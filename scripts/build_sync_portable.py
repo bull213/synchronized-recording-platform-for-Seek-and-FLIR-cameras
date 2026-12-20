@@ -28,7 +28,7 @@ APP_FILES = ('launch_sync.py', 'sync-rec.py', 'camera_recorder_gui.py',
              'requirements-export.txt', 'Export_Sync_Recorder.cmd', 'Start_Sync_Recorder.cmd',
              'Setup_New_PC.cmd', 'Install_Camera_Drivers.cmd', 'Demo_Sync_Recorder.cmd',
              'START_SYNC_HERE.html', 'README.md', 'Start_Sync_Recorder.ps1',
-             'Create_Desktop_Shortcut.ps1', 'Create_Desktop_Shortcut.cmd')
+             'Create_Desktop_Shortcut.ps1', 'Create_Desktop_Shortcut.cmd', 'Collect_Crash_Evidence.cmd')
 VC_RUNTIMES = {'msvcp140.dll', 'msvcp140_1.dll', 'msvcp140_2.dll',
                'vcruntime140.dll', 'vcruntime140_1.dll', 'vcomp140.dll'}
 
@@ -47,7 +47,7 @@ def copy_editable_source(destination, source=SOURCE):
             shutil.copytree(source / name, destination / name,
                             ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
     (destination / 'scripts').mkdir()
-    for name in ('build_sync_portable.py', 'sync_runtime_hook.py'):
+    for name in ('build_sync_portable.py', 'sync_runtime_hook.py', 'collect_crash_evidence.ps1'):
         shutil.copy2(source / 'scripts' / name, destination / 'scripts' / name)
 
 

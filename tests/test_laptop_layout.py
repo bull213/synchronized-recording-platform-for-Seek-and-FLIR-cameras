@@ -22,15 +22,12 @@ def pump(app, check=lambda: True, seconds=10):
 
 
 @pytest.fixture
-def window(tmp_path, monkeypatch):
+def window(tmp_path):
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
     # Windows' offscreen plugin does not discover system fonts itself.
     if os.name == 'nt':
         QtGui.QFontDatabase.addApplicationFont('C:/Windows/Fonts/segoeui.ttf')
         QtGui.QFontDatabase.addApplicationFont('C:/Windows/Fonts/consola.ttf')
-    original = QtCore.QSettings
-    monkeypatch.setattr(QtCore, 'QSettings', lambda *args: original(
-        str(tmp_path / 'display.ini'), original.Format.IniFormat))
     win = UnifiedWindow(DemoCameraCore())
     win.output.setText(str(tmp_path))
     win.show()

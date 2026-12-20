@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import queue
+import shutil
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -15,10 +16,13 @@ from ultramic_studio.recorder.ui import camera_previews
 from ultramic_studio.recorder.ui.events import handle_camera_events
 from ultramic_studio.recorder.ui.presentation import RecorderPresentation
 from ultramic_studio.recorder.coordinator import RecordingCoordinator
+from ultramic_studio.recorder.reliability import set_watchdog_stats, watchdog_tick
 from ultramic_studio.recorder.cameras.calibration import SEEK_CALIBRATIONS, get_seek_calibration
 from ultramic_studio.audio import DemoSource, create_input_source
-from ultramic_studio.core import RecordingConfig
+from ultramic_studio.core import MAX_SEGMENT_SECONDS, RecordingConfig
 from ultramic_studio.gui import MainWindow, button, label
+from ultramic_studio.mp3_chunks import SPEEDS, rebuild_report
+from ultramic_studio.settings import app_settings
 from ultramic_studio.synchronized import SynchronizedAudioEngine, calibrate_source_clock
 from ultramic_studio.triggers import SerialTrigger, SoftwareTrigger
 
@@ -51,6 +55,7 @@ class UnifiedWindow(RecorderPresentation, MainWindow):
         self._fit_screen()
         QtCore.QTimer.singleShot(0, self._restore_sidebar_width)
         self._update_status_bar()
+        set_watchdog_stats(self._diagnostic_stats)
         self.controller.connect()
         if demo_audio:
             self.mode.setCurrentIndex(1)
@@ -63,7 +68,7 @@ class UnifiedWindow(RecorderPresentation, MainWindow):
 
     def _build(self):
         """Construct recording controls, camera preview panes, and triggers."""
-        self.settings = QtCore.QSettings('UltramicStudio', 'CombinedRecorder')
+        self.settings = app_settings('CombinedRecorder')
         super()._build()
         if not Path(self.output.text()).expanduser().is_dir():
             self.output.setText(str(Path.cwd()))
@@ -87,6 +92,36 @@ class UnifiedWindow(RecorderPresentation, MainWindow):
         self.source_group.setTitle('01   OPTIONAL MICROPHONE')
         self.pre.setToolTip('Saved separately as pretrigger.wav. The main WAV begins at the Seek start.')
         self.stop.setToolTip('Stop the shared take; armed external triggers remain active.')
+
+        self.audio_chunk = W.QSpinBox()
+        self.audio_chunk.setAccessibleName('Audio chunk length')
+        self.audio_chunk.setRange(10, MAX_SEGMENT_SECONDS)
+        self.audio_chunk.setSingleStep(10)
+        self.audio_chunk.setSuffix(' s')
+        self.audio_chunk.setValue(self.settings.value('audio/chunk_seconds', 30, type=int))
+        self.audio_chunk.setToolTip('The WAV and MP3 are saved in parts of this length, like the FLIR video parts.\n'
+                                    'If the app or PC stops, only the last part is affected.')
+        self.mp3_speed = W.QComboBox()
+        self.mp3_speed.setAccessibleName('MP3 speed')
+        for speed in SPEEDS:
+            text = self._speed_text(speed)
+            self.mp3_speed.addItem(text[:1].upper() + text[1:], speed)
+        self.mp3_speed.setCurrentIndex(max(0, self.mp3_speed.findData(
+            self.settings.value('audio/mp3_speed', 10, type=int))))
+        self.mp3_speed.setToolTip('10× slower plays 20–100 kHz calls as audible 2–10 kHz sound.\n'
+                                  'Normal speed keeps only sound below about 20 kHz.')
+        self.audio_chunk.valueChanged.connect(self._audio_output_changed)
+        self.mp3_speed.currentIndexChanged.connect(self._audio_output_changed)
+        self.auto_mp3.toggled.connect(self.update_controls)
+
+    @staticmethod
+    def _speed_text(speed):
+        return '{} ({})'.format(*SPEEDS[speed])
+
+    def _audio_output_changed(self):
+        self.settings.setValue('audio/chunk_seconds', self.audio_chunk.value())
+        self.settings.setValue('audio/mp3_speed', self.mp3_speed.currentData())
+        self.update_controls()
 
     def _build_camera_monitor_page(self) -> W.QWidget:
         cameras = W.QWidget()
@@ -314,6 +349,7 @@ class UnifiedWindow(RecorderPresentation, MainWindow):
         menu.addAction('Multi-mouse thermal plot…', self.open_group_thermal_plot)
         menu.addAction('Export last session MP3', self.export_last)
         menu.addAction('Play last MP3', self.play_last)
+        menu.addAction('Rebuild MP3 parts from WAV…', lambda: self.rebuild_mp3_parts())
 
     # -------------------------------------------------------------------------
     # Screen and Visibility Management
@@ -431,7 +467,8 @@ class UnifiedWindow(RecorderPresentation, MainWindow):
         self.controller.configure(label=self.session_label.text(), output=self.output.text(),
                                   sample_mode=('custom', 'all', 'after_shutter')[self.sample_mode.currentIndex()],
                                   seek_calibration=self.calibration.currentData(),
-                                  sample_hz=self.sample_hz.value(), **self._recording_options())
+                                  sample_hz=self.sample_hz.value(), audio_chunk_seconds=self.audio_chunk.value(),
+                                  audio_mp3_speed=self.mp3_speed.currentData(), **self._recording_options())
         if self.engine:
             self.engine.config.label = self.session_label.text()
 
@@ -475,9 +512,20 @@ class UnifiedWindow(RecorderPresentation, MainWindow):
         mp3_only = self.record_mode.currentIndex() == 3
         self.pre.setEnabled(self.pre.isEnabled() and not mp3_only)
         self.auto_mp3.setEnabled(self.auto_mp3.isEnabled() and not mp3_only)
+        self.audio_chunk.setEnabled(not locked)
+        self.mp3_speed.setEnabled(not locked and (mp3_only or self.auto_mp3.isChecked()))
         if hasattr(self, 'audio_output_note'):
-            self.audio_output_note.setText('Normal-speed MP3 only. Conversion finishes after Stop.' if mp3_only else
-                                          'Original WAV + optional 10× slower MP3.\nWAV files split every 30 minutes (~720 MB).')
+            seconds = self.audio_chunk.value()
+            speed = self._speed_text(self.mp3_speed.currentData())
+            if mp3_only:
+                text = (f'MP3 parts at {speed}, one every {seconds} s, saved while recording. '
+                        'The WAV is kept until Stop verifies every part.')
+            elif self.auto_mp3.isChecked():
+                text = (f'Original WAV + MP3 at {speed}, both split every {seconds} s. '
+                        'A crash affects only the last part.')
+            else:
+                text = f'Original WAV, split every {seconds} s. A crash affects only the last part.'
+            self.audio_output_note.setText(text)
 
     # -------------------------------------------------------------------------
     # Transport and Shortcuts
@@ -746,6 +794,7 @@ class UnifiedWindow(RecorderPresentation, MainWindow):
 
     def tick(self):
         """Unified timer tick updating cameras, audio, clock calibrations, and take duration."""
+        watchdog_tick()
         self._finish_mic_action()
         super().tick()
         self._handle_camera_events()
@@ -760,6 +809,31 @@ class UnifiedWindow(RecorderPresentation, MainWindow):
         self._tick_elapsed_duration()
         self._tick_shutdown_completion()
         self.update_controls()
+
+    def _diagnostic_stats(self):
+        """Heartbeat fields, read by the diagnostics thread: never touch Qt objects here."""
+        controller = self.controller
+        stats = dict(state=controller.state, take=controller.take_number,
+                     frame_buffer_mb=round(self.core.save_q.snapshot()['bytes'] / 2 ** 20, 1))
+        engine, source = self.engine, self.source
+        if engine is not None:
+            snap = engine.snapshot()
+            stats.update(audio_inbox=engine.inbox.qsize(), audio_preview_drops=snap['preview_drops'],
+                         audio_recording=snap['recording'], audio_error=snap['error'],
+                         audio_recorded_s=round(snap['recorded_samples'] / engine.config.rate, 1))
+            last = getattr(source, 'last_callback_ns', None)
+            if last:
+                stats['audio_last_block_age_s'] = round((time.perf_counter_ns() - last) / 1e9, 3)
+            mp3 = getattr(getattr(engine, 'session', None), 'mp3', None)
+            if mp3 is not None:
+                parts = mp3.snapshot()
+                stats.update(mp3_queue_mb=parts['queued_mb'], mp3_parts_complete=parts['parts_complete'],
+                             mp3_needs_repair=len(parts['needs_repair']), mp3_error=parts['error'])
+        try:
+            stats['disk_free_gb'] = round(shutil.disk_usage(controller.options['output']).free / 2 ** 30, 1)
+        except OSError:
+            pass
+        return stats
 
     def _tick_badge_and_quality(self):
         demo = getattr(self.core, 'demo', False) or bool(self.engine and self.engine.config.demo)
@@ -836,13 +910,24 @@ class UnifiedWindow(RecorderPresentation, MainWindow):
         data = dialog.result_data
         settings = {key: value for key, value in data.items()
                     if key not in ('input_dir', 'groups')}
+        import warnings
         try:
-            output = create_group_plot(data['input_dir'], data['groups'], settings=settings)
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter('always', RuntimeWarning)
+                output = create_group_plot(data['input_dir'], data['groups'], settings=settings)
         except Exception as exc:
             print(f'Multi-mouse thermal plot failed: {exc}', file=sys.stderr)
             W.QMessageBox.warning(self, 'Multi-mouse thermal plot', str(exc))
             return
-        W.QMessageBox.information(self, 'Multi-mouse thermal plot', f'Figure saved to:\n{output}')
+        notes = list(dict.fromkeys(str(w.message) for w in caught if issubclass(w.category, RuntimeWarning)))
+        message = f'Figure saved to:\n{output}'
+        if notes:
+            for note in notes:
+                print(f'Multi-mouse thermal plot warning: {note}', file=sys.stderr)
+            message += '\n\nWarnings:\n• ' + '\n• '.join(notes)
+            W.QMessageBox.warning(self, 'Multi-mouse thermal plot', message)
+        else:
+            W.QMessageBox.information(self, 'Multi-mouse thermal plot', message)
 
     def play_last(self):
         if self._last_mp3 and self._last_mp3.exists():
@@ -851,10 +936,28 @@ class UnifiedWindow(RecorderPresentation, MainWindow):
             super().play_last()
 
     def export_last(self):
-        if self._last_mp3 and self._last_mp3.exists():
-            self.log(f'Normal-speed MP3 already saved: {self._last_mp3}')
+        # Cameras + microphone keeps its WAV, so a whole-take 10x MP3 can still be exported on request.
+        if self.last_session is None and self._last_mp3 and self._last_mp3.exists():
+            self.log(f'MP3 parts already saved in {self._last_mp3.parent}')
         else:
             super().export_last()
+
+    def rebuild_mp3_parts(self, folder=None):
+        """Rebuild missing or damaged MP3 parts (e.g. after a crash) from the WAV files under a folder."""
+        if self.controller.state != 'idle':
+            self.error('Stop the current take before rebuilding MP3 parts.')
+            return
+        if folder is None:
+            start = str(self.controller.run_dir or self.output.text())
+            name = W.QFileDialog.getExistingDirectory(self, 'Rebuild MP3 parts from WAV: choose a take or run folder',
+                                                      start)
+            if not name:
+                return
+            folder = name
+        key = f'rebuild:{folder}'
+        if key not in self.exports:
+            self.exports[key] = self.background.submit(rebuild_report, Path(folder))
+            self.log(f'Rebuilding MP3 parts from WAV under {folder}…')
 
     # -------------------------------------------------------------------------
     # Lifecycle
@@ -873,6 +976,7 @@ class UnifiedWindow(RecorderPresentation, MainWindow):
             self._roi_window.close()
         if self._shutdown_complete:
             self.timer.stop()
+            set_watchdog_stats(None)  # The heartbeat must not keep the closed window alive.
             if self.serial_trigger:
                 self.serial_trigger.close()
             if self.software_trigger:

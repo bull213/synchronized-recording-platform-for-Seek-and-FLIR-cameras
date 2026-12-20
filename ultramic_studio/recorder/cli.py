@@ -26,6 +26,9 @@ def _parse_args(argv):
     action.add_argument('--check-setup', action='store_true', help='Check installed libraries and devices')
     action.add_argument('--self-test', action='store_true', help='Test recording with synthetic data')
     action.add_argument('--demo-cameras', action='store_true', help='Use synthetic cameras without camera hardware')
+    action.add_argument('--repair-audio', type=Path, metavar='FOLDER',
+                        help='Rebuild missing or damaged MP3 parts from the WAV files under FOLDER '
+                             '(a take, a run folder, or a whole recording folder) and exit')
     parser.add_argument('--demo-audio', action='store_true', help='Start synthetic microphone monitoring')
     parser.add_argument('--report', type=Path, help='Write setup or self-test results to this file')
     args = parser.parse_args(argv)
@@ -38,6 +41,14 @@ def main(argv=None):
     """Run the selected action and return its exit code."""
     _ensure_console_streams()
     args = _parse_args(argv)
+    if args.repair_audio is not None:
+        from ultramic_studio.mp3_chunks import rebuild_report
+        try:
+            print(rebuild_report(args.repair_audio))
+            return 0
+        except Exception as exc:
+            print(f'MP3 rebuild failed: {exc}', file=sys.stderr)
+            return 1
     try:
         if args.check_setup or args.self_test:
             from .diagnostics import check_setup, self_test

@@ -1,5 +1,6 @@
 """Characterize the externally saved take and audio-output contracts."""
 import json
+import wave
 
 import pytest
 
@@ -62,28 +63,44 @@ def test_audio_report_preserves_sample_offset_and_missing_session_error(tmp_path
     }
 
 
-def test_mp3_failure_retains_staging_and_success_removes_only_staging(tmp_path):
+def test_mp3_parts_failure_retains_wav_and_only_verified_parts_remove_staging(tmp_path):
     staging = tmp_path / '.audio_fixture'
     session = staging / 'capture'
     session.mkdir(parents=True)
-    (session / 'session.json').write_text(json.dumps({'segments': [{'file': 'audio.wav'}]}), encoding='utf-8')
-    (session / 'audio.wav').write_bytes(b'synthetic fixture')
+    (session / 'session.json').write_text(json.dumps({
+        'recorded_samples': 300, 'mp3_dir': '../..', 'mp3_stem': 'microphone_take02', 'mp3_time_expansion': 10,
+        'segments': [{'file': 'audio_0001.wav', 'first_file_sample': 0, 'samples': 200},
+                     {'file': 'audio_0002.wav', 'first_file_sample': 200, 'samples': 100}]}), encoding='utf-8')
+    for name, frames in (('audio_0001.wav', 200), ('audio_0002.wav', 100)):
+        with wave.open(str(session / name), 'wb') as handle:
+            handle.setparams((1, 2, 200_000, 0, 'NONE', 'not compressed'))
+            handle.writeframes(bytes(2 * frames))
     take = {'audio_path': '.audio_fixture/capture'}
+    names = ['microphone_take02_part0001_10x.mp3', 'microphone_take02_part0002_10x.mp3']
 
-    def fail(*args, **kwargs):
+    def parts(written=2, samples=(200, 100)):
+        def repair(session_dir):
+            assert session_dir == session
+            entries = []
+            for index, (name, count) in enumerate(zip(names, samples)):
+                if index < written:
+                    (tmp_path / name).write_bytes(b'mp3' * (index + 1))
+                entries.append(dict(part=index + 1, file=name, first_file_sample=200 * index, samples=count,
+                                    bytes=3 * (index + 1), status='complete', source='live'))
+            return entries
+        return repair
+
+    def fail(session_dir):
         raise OSError('encoder unavailable')
 
-    with pytest.raises(RuntimeError, match='recoverable WAV retained'):
-        finish_mp3(take, tmp_path, 2, staging, encode=fail)
-    assert (session / 'audio.wav').is_file()
-    assert 'mp3_path' not in take
+    # Encoder failure, a part missing on disk, and parts that do not cover every sample all keep the WAV.
+    for repair in (fail, parts(written=1), parts(samples=(200, 99))):
+        with pytest.raises(RuntimeError, match='recoverable WAV retained'):
+            finish_mp3(take, tmp_path, staging, repair=repair)
+        assert (session / 'audio_0002.wav').is_file()
+        assert 'mp3_parts' not in take
 
-    def save(paths, destination, *, time_expansion, write_metadata):
-        assert paths == [session / 'audio.wav']
-        assert time_expansion == 1 and not write_metadata
-        destination.write_bytes(b'synthetic mp3')
-
-    assert finish_mp3(take, tmp_path, 2, staging, encode=save)
-    assert (tmp_path / 'microphone_take02.mp3').is_file()
-    assert take['mp3_path'] == 'microphone_take02.mp3'
+    assert finish_mp3(take, tmp_path, staging, repair=parts())
+    assert (take['mp3_parts'], take['mp3_dir'], take['mp3_first_part']) == (2, '.', names[0])
+    assert sorted(p.name for p in tmp_path.iterdir()) == names
     assert not staging.exists()

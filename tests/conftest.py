@@ -8,12 +8,9 @@ import pytest
 
 @pytest.fixture(autouse=True)
 def isolated_preferences(tmp_path):
-    from PySide6 import QtCore
+    from ultramic_studio.settings import redirect_settings
 
-    settings = QtCore.QSettings
-    settings.setDefaultFormat(settings.Format.IniFormat)
-    for scope in (settings.Scope.UserScope, settings.Scope.SystemScope):
-        settings.setPath(settings.Format.IniFormat, scope, str(tmp_path / 'preferences'))
+    redirect_settings(tmp_path / 'preferences')
 
 
 @pytest.fixture

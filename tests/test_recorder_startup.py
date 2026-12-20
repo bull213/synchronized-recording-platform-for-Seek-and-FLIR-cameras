@@ -54,6 +54,23 @@ def test_gui_dispatch_passes_explicit_options_and_returns_event_loop_code(monkey
     assert received == [(demo_core if demo else capture, True)]
 
 
+def test_repair_audio_rebuilds_mp3_parts_without_starting_the_app(tmp_path, capsys):
+    from ultramic_studio.core import AudioBlock, RecordingConfig, SessionWriter
+    session = tmp_path / 'run' / 'microphone' / 'take01'
+    config = RecordingConfig(output=tmp_path, pre_seconds=0, segment_seconds=1, auto_mp3=False,
+                             mp3_dir=session / 'mp3_parts', mp3_stem='microphone_take01')
+    writer = SessionWriter(config, 0, [], {'source': 'manual'}, destination=session)
+    writer.write(AudioBlock(bytes(2 * 50_000), 0))
+    writer.mp3.close()
+    assert writer.mp3.join(20)
+    assert cli.main(['--repair-audio', str(tmp_path / 'run')]) == 0
+    writer.close()
+    assert (session / 'mp3_parts' / 'microphone_take01_part0001_10x.mp3').is_file()
+    assert '1 MP3 part' in capsys.readouterr().out
+    assert cli.main(['--repair-audio', str(tmp_path / 'empty')]) == 1
+    assert 'No audio take' in capsys.readouterr().err
+
+
 def test_startup_exception_is_reported(monkeypatch, capsys):
     def fail(report):
         raise RuntimeError('diagnostic failure')
@@ -86,6 +103,9 @@ def test_exported_source_imports_and_launches_without_root_modules(tmp_path):
     destination = tmp_path / 'Moved recorder source'
     copy_editable_source(destination)
     assert not list(destination.rglob('__pycache__'))
+    # Lab PCs run exported copies: crash evidence collection must travel with the app.
+    assert (destination / 'Collect_Crash_Evidence.cmd').is_file()
+    assert (destination / 'scripts' / 'collect_crash_evidence.ps1').is_file()
     env = dict(os.environ)
     env.pop('PYTHONPATH', None)
     result = subprocess.run([sys.executable, '-c',

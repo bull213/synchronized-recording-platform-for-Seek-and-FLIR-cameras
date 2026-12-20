@@ -127,6 +127,48 @@ def test_warning_and_export_failure_remain_visible_in_preview_mode(window):
     assert 'WAV retained' in win.result_label.text()
 
 
+def test_audio_chunk_length_and_mp3_speed_are_saved_and_sent_to_the_recorder(window):
+    app, win = window
+    assert (win.audio_chunk.value(), win.mp3_speed.currentData()) == (30, 10)
+    win.record_mode.setCurrentIndex(3)
+    assert '30 s' in win.audio_output_note.text() and '10×' in win.audio_output_note.text()
+    win.audio_chunk.setValue(45)
+    win.mp3_speed.setCurrentIndex(win.mp3_speed.findData(1))
+    assert '45 s' in win.audio_output_note.text() and 'normal speed' in win.audio_output_note.text()
+    win._sync_options()
+    assert (win.controller.options['audio_chunk_seconds'], win.controller.options['audio_mp3_speed']) == (45, 1)
+    assert (win.settings.value('audio/chunk_seconds', type=int), win.settings.value('audio/mp3_speed', type=int)) == (45, 1)
+    # Cameras + microphone: the speed applies only when MP3 parts are saved; the WAV split always applies.
+    win.record_mode.setCurrentIndex(1)
+    win.auto_mp3.setChecked(False)
+    assert win.audio_chunk.isEnabled() and not win.mp3_speed.isEnabled()
+    win.auto_mp3.setChecked(True)
+    assert win.mp3_speed.isEnabled()
+
+
+def test_rebuild_mp3_parts_repairs_a_crashed_take_in_the_background(window, tmp_path, monkeypatch):
+    from ultramic_studio.core import AudioBlock, RecordingConfig, SessionWriter
+    app, win = window
+    messages = []
+    monkeypatch.setattr(win, 'log', messages.append)
+    run = tmp_path / 'crashed_run'
+    session = run / 'microphone' / 'take01'
+    config = RecordingConfig(output=tmp_path, pre_seconds=0, segment_seconds=1, auto_mp3=False,
+                             mp3_dir=session / 'mp3_parts', mp3_stem='microphone_take01')
+    writer = SessionWriter(config, 0, [], {'source': 'manual'}, destination=session)
+    silence = bytes(2 * 2000)
+    for first in range(0, 300_000, 2000):
+        writer.write(AudioBlock(silence, first))
+    writer.mp3.close()  # The process "crashes": the open part is never finished.
+    assert writer.mp3.join(20)
+    win.rebuild_mp3_parts(run)
+    pump(app, lambda: not win.exports)
+    writer.close()
+    assert (session / 'mp3_parts' / 'microphone_take01_part0002_10x.mp3').is_file()
+    assert not list((session / 'mp3_parts').glob('*.partial.mp3'))
+    assert any('2 MP3 parts' in message and '1 rebuilt' in message for message in messages), messages
+
+
 def test_cage_export_guard_and_keyboard_labels_are_visible(window):
     app, win = window
     assert win.record_mode.accessibleName() == 'Recording mode'

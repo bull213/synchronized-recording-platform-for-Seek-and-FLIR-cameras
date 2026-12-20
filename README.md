@@ -76,7 +76,7 @@ See [setup](docs/SETUP.md) for real device requirements and
 | Mode | Devices and output |
 | --- | --- |
 | Cameras only | Seek thermal CSV, Seek and FLIR MP4 previews, timing logs, and take reports; no microphone required. |
-| Cameras + microphone | Camera outputs plus aligned PCM WAV and optional separate pre-trigger audio. |
+| Cameras + microphone | Camera outputs plus aligned PCM WAV and optional separate pre-trigger audio. If Seek is not connected, records FLIR + microphone only; the take report has `seek_included: false` and offsets are measured from the first FLIR frame. |
 | Seek only | Seek thermal CSV, video, and timing data; no FLIR or microphone required. |
 | FLIR only | MP4 files from connected FLIR cameras; no Seek or microphone required. |
 | Microphone only | Normal-speed MP3; temporary WAV is retained if conversion fails. |

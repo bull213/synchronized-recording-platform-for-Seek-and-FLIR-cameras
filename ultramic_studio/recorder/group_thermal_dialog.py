@@ -7,7 +7,19 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from PySide6 import QtCore, QtWidgets as W
 
-from ultramic_studio.recorder.group_thermal_plot import DEFAULT_PLOT_SETTINGS, parse_time_str
+from ultramic_studio.recorder.group_thermal_plot import DEFAULT_PLOT_SETTINGS, parse_exclusions, parse_time_str
+from ultramic_studio.settings import app_settings
+
+# Genotype labels typed in the Cage ROI tool that mean the same group
+GENOTYPE_ALIASES = {
+    'd': 'Dravet', 'dr': 'Dravet', 'drv': 'Dravet', 'dravet': 'Dravet',
+    'wt': 'WT', 'wildtype': 'WT', 'wild type': 'WT', 'wild-type': 'WT',
+}
+
+
+def normalize_genotype(label: str) -> str:
+    label = (label or '').strip()
+    return GENOTYPE_ALIASES.get(label.lower(), label) or 'WT'
 
 
 class GroupThermalPlotDialog(W.QDialog):
@@ -17,7 +29,7 @@ class GroupThermalPlotDialog(W.QDialog):
 
     def __init__(self, parent, preferences, initial_dir):
         super().__init__(parent)
-        self.preferences = preferences or QtCore.QSettings('UltramicStudio', 'GroupThermalPlot')
+        self.preferences = preferences or app_settings('GroupThermalPlot')
         self.result_data = None
         self._last_imported_roi_folder = None
         self._last_imported_cages = []
@@ -72,8 +84,8 @@ class GroupThermalPlotDialog(W.QDialog):
         import_roi.setStyleSheet('font-weight: bold; background-color: #243447; color: #4c9aff; padding: 4px 10px;')
         add_group = W.QPushButton('Add group')
         remove_group = W.QPushButton('Remove selected group')
-        add_files = W.QPushButton('Choose files for group…')
-        add_folder = W.QPushButton('Choose mouse folder…')
+        add_files = W.QPushButton('Add files to group…')
+        add_folder = W.QPushButton('Add folder to group…')
         group_buttons.addWidget(import_roi)
         group_buttons.addWidget(add_group)
         group_buttons.addWidget(remove_group)
@@ -82,16 +94,21 @@ class GroupThermalPlotDialog(W.QDialog):
         group_buttons.addStretch(1)
         layout.addLayout(group_buttons)
 
+        import_roi.setToolTip('Add every mouse of a Cage ROI export (or an experiment folder that contains one) '
+                              'to the groups named by its genotypes. Can be repeated for exports in other locations.')
+        add_files.setToolTip('Add single-mouse CSV/NPZ files from any location to the selected group.')
+        add_folder.setToolTip('Add a mouse folder, a Cage ROI export folder or an experiment folder from any location '
+                              '(including network paths) to the selected group. All mice found inside are added.')
         import_roi.clicked.connect(lambda: self.import_cage_roi_folder())
         add_group.clicked.connect(lambda: self._add_group())
         remove_group.clicked.connect(self._remove_group)
         add_files.clicked.connect(self._choose_files)
         add_folder.clicked.connect(self._choose_folder)
-        self.mode_timeseries.toggled.connect(self._update_table_from_cages)
+        self.mode_timeseries.toggled.connect(self._apply_mode_to_table)
 
         init_path = Path(initial_dir) if initial_dir else None
         if init_path and ((init_path / 'roi_config.json').is_file() or (init_path / 'manifest.json').is_file()):
-            self.import_cage_roi_folder(init_path)
+            self.import_cage_roi_folder(init_path, mode='replace')
         else:
             for name, files in self.groups.items():
                 self._add_group(name, files)
@@ -110,12 +127,26 @@ class GroupThermalPlotDialog(W.QDialog):
 
         # Start Time (Time 0 clock alignment)
         saved_start = data.get('START_TIME', data.get('start_time', '07:00'))
-        st = parse_time_str(saved_start)
+        st = parse_time_str(saved_start)  # None means "align to recording start"
+        start_from_recording = st is None
+        if st is None:
+            st = parse_time_str(DEFAULT_PLOT_SETTINGS['START_TIME'])
         self.start_time = W.QTimeEdit(QtCore.QTime(st.hour, st.minute))
         self.start_time.setDisplayFormat('HH:mm')
         self.start_time.setToolTip('Reference clock time (e.g. 05:00 or 07:00). All mice align with Time 0 at this clock time.')
-        options.addRow('Start time (Time 0 clock)', self.start_time)
+        self.start_from_recording = W.QCheckBox('Align to recording start')
+        self.start_from_recording.setToolTip('Time 0 is the first frame of each recording instead of a fixed clock time.')
+        self.start_from_recording.toggled.connect(lambda checked: self.start_time.setEnabled(not checked))
+        self.start_from_recording.setChecked(start_from_recording)
+        self.start_time.setEnabled(not start_from_recording)
+        start_box = W.QHBoxLayout()
+        start_box.addWidget(self.start_time)
+        start_box.addSpacing(16)
+        start_box.addWidget(self.start_from_recording)
+        start_box.addStretch(1)
+        options.addRow('Start time (Time 0 clock)', start_box)
         self.controls['start_time'] = self.start_time
+        self.controls['start_from_recording'] = self.start_from_recording
 
         # Time Window (e.g. 24h, 48h, etc.)
         saved_win = int(data.get('TIME_WINDOW_HOURS', data.get('plot_hours', 24)))
@@ -131,13 +162,13 @@ class GroupThermalPlotDialog(W.QDialog):
         # Light-Dark Cycle
         cycle_box = W.QHBoxLayout()
         saved_on = data.get('LIGHTS_ON_TIME', f"{data.get('lights_on', 7):02d}:00")
-        on_t = parse_time_str(saved_on)
+        on_t = parse_time_str(saved_on) or parse_time_str(DEFAULT_PLOT_SETTINGS['LIGHTS_ON_TIME'])
         self.lights_on = W.QTimeEdit(QtCore.QTime(on_t.hour, on_t.minute))
         self.lights_on.setDisplayFormat('HH:mm')
         self.lights_on.setToolTip('Clock time when lights turn ON in the animal facility.')
 
         saved_off = data.get('LIGHTS_OFF_TIME', f"{data.get('lights_off', 19):02d}:00")
-        off_t = parse_time_str(saved_off)
+        off_t = parse_time_str(saved_off) or parse_time_str(DEFAULT_PLOT_SETTINGS['LIGHTS_OFF_TIME'])
         self.lights_off = W.QTimeEdit(QtCore.QTime(off_t.hour, off_t.minute))
         self.lights_off.setDisplayFormat('HH:mm')
         self.lights_off.setToolTip('Clock time when lights turn OFF in the animal facility.')
@@ -163,6 +194,34 @@ class GroupThermalPlotDialog(W.QDialog):
         self.match_common.setChecked(bool(data.get('MATCH_COMMON_SUPPORT', True)))
         options.addRow('', self.match_common)
         self.controls['match_common'] = self.match_common
+
+        # Room-temperature correction
+        self.subtract_floor = W.QCheckBox('Subtract cage-floor temperature (remove room-temperature swings)')
+        self.subtract_floor.setToolTip(
+            'Plots each mouse as its warmest pixel minus the average of its cage area.\n'
+            'The camera reads fur, which follows the room: if the room is colder at night, '
+            'mice look colder at night too.\nNeeds Cage ROI exports (temperature_timeseries.csv).')
+        self.subtract_floor.setChecked(bool(data.get('SUBTRACT_CAGE_FLOOR', False)))
+        options.addRow('', self.subtract_floor)
+        self.controls['subtract_floor'] = self.subtract_floor
+
+        # Excluded periods (unusable data, e.g. mouse removed from its cage or on a heating pad)
+        self.exclusions = W.QPlainTextEdit()
+        self.exclusions.setPlaceholderText(
+            'One per line:  mouse, from, to   (local time YYYY-MM-DD HH:MM; "end" = until the recording ends)\n'
+            'e.g.  D_02, 2026-11-11 15:15, end\n'
+            '      4415, 2026-11-25 10:00, 2026-11-25 14:00')
+        self.exclusions.setToolTip('Data of that mouse in that period is ignored. The mouse can be given by its '
+                                   'mouse ID or its mouse folder name. Lines starting with # are ignored.')
+        self.exclusions.setFixedHeight(84)
+        saved_excl = data.get('EXCLUDE_PERIODS') or []
+        if isinstance(saved_excl, str):
+            saved_excl = saved_excl.splitlines()
+        self.exclusions.setPlainText('\n'.join(
+            r if isinstance(r, str) else f"{r.get('mouse', '')}, {r.get('start') or 'start'}, {r.get('end') or 'end'}"
+            for r in saved_excl))
+        options.addRow('Excluded periods', self.exclusions)
+        self.controls['exclusions'] = self.exclusions
 
         # Output options (PNG only)
         out_label = W.QLabel('Output figure settings (PNG):')
@@ -206,117 +265,252 @@ class GroupThermalPlotDialog(W.QDialog):
         if row >= 0:
             self.table.removeRow(row)
 
+    # ------------------------------------------------------------------
+    # Group entries: files and folders may come from any location
+    # ------------------------------------------------------------------
+
+    def _store_path(self, path: Path | str) -> str:
+        """Return the table entry for a path: relative to the default data folder if inside it, else absolute."""
+        p_res = Path(path).resolve()
+        text = self.input_dir.text().strip()
+        if text:
+            try:
+                return p_res.relative_to(Path(text).resolve()).as_posix()
+            except (ValueError, OSError):
+                pass
+        return str(p_res)
+
+    def _entry_path(self, entry: str) -> Path:
+        """Resolve a table entry back to a filesystem path."""
+        path = Path(entry)
+        if not path.is_absolute():
+            path = Path(self.input_dir.text().strip() or Path.cwd()) / path
+        return path
+
+    @staticmethod
+    def _is_mouse_dir(path: Path) -> bool:
+        return path.is_dir() and ((path / 'temperature_timeseries.csv').is_file() or (path / 'pixels').is_dir())
+
+    @classmethod
+    def _find_mouse_dirs(cls, folder: Path) -> list[Path]:
+        """Mouse folders in `folder`: itself, its children, or its grandchildren (experiment → ROI run → mice)."""
+        folder = Path(folder)
+        if folder.name == 'pixels' and cls._is_mouse_dir(folder.parent):
+            return [folder.parent]
+        if cls._is_mouse_dir(folder):
+            return [folder]
+        try:
+            children = sorted(p for p in folder.iterdir() if p.is_dir())
+        except OSError:
+            return []
+        mice = [p for p in children if cls._is_mouse_dir(p)]
+        if mice:
+            return mice
+        found = []
+        for child in children:
+            try:
+                found.extend(sorted(p for p in child.iterdir() if cls._is_mouse_dir(p)))
+            except OSError:
+                continue
+        return found
+
+    def _mouse_target(self, mouse_dir: Path) -> Path:
+        """Pick the file/folder to load for a mouse according to the data-source mode."""
+        use_pixels = hasattr(self, 'mode_pixels') and self.mode_pixels.isChecked()
+        if use_pixels and (mouse_dir / 'pixels').is_dir():
+            return mouse_dir / 'pixels'
+        if (mouse_dir / 'temperature_timeseries.csv').is_file():
+            return mouse_dir / 'temperature_timeseries.csv'
+        return mouse_dir
+
+    def _row_entries(self, row: int) -> list[str]:
+        item = self.table.item(row, 1)
+        return [f.strip() for f in (item.text() if item else '').split(';') if f.strip()]
+
+    def _append_entries(self, row: int, entries: list[str]):
+        current = self._row_entries(row)
+        for entry in entries:
+            if entry not in current:
+                current.append(entry)
+        self.table.item(row, 1).setText('; '.join(current))
+
     def _choose_files(self):
         row = self.table.currentRow()
         if row < 0:
-            W.QMessageBox.information(self, 'Choose files', 'Select a group row first.')
+            W.QMessageBox.information(self, 'Add files', 'Select a group row first.')
             return
         start_folder = self.input_dir.text() or str(Path.cwd())
         paths, _ = W.QFileDialog.getOpenFileNames(
             self, 'Select one or more single-mouse thermal files', start_folder,
             'Thermal files (*.csv *.npz);;NumPy archives (*.npz);;CSV files (*.csv);;All files (*.*)')
-        if not paths:
-            return
-
-        # Store filenames or paths relative to input_dir if possible
-        default_folder = Path(self.input_dir.text() or Path.cwd()).resolve()
-        stored = []
-        for p in paths:
-            p_res = Path(p).resolve()
-            try:
-                rel = p_res.relative_to(default_folder)
-                stored.append(str(rel))
-            except ValueError:
-                stored.append(str(p_res))
-
-        self.table.item(row, 1).setText('; '.join(stored))
+        if paths:
+            self._append_entries(row, [self._store_path(p) for p in paths])
 
     def _choose_folder(self):
         row = self.table.currentRow()
         if row < 0:
-            W.QMessageBox.information(self, 'Choose folder', 'Select a group row first.')
+            W.QMessageBox.information(self, 'Add folder', 'Select a group row first.')
             return
         start_folder = self.input_dir.text() or str(Path.cwd())
-        folder = W.QFileDialog.getExistingDirectory(self, 'Select mouse run or pixels folder', start_folder)
-        if not folder:
-            return
-        default_folder = Path(self.input_dir.text() or Path.cwd()).resolve()
-        p_res = Path(folder).resolve()
-        try:
-            rel = str(p_res.relative_to(default_folder))
-        except ValueError:
-            rel = str(p_res)
-        current = [f.strip() for f in self.table.item(row, 1).text().split(';') if f.strip()]
-        if rel not in current:
-            current.append(rel)
-        self.table.item(row, 1).setText('; '.join(current))
+        folder = W.QFileDialog.getExistingDirectory(
+            self, 'Select a mouse folder, Cage ROI export folder or experiment folder', start_folder)
+        if folder:
+            self.add_folder_to_group(row, folder)
 
-    def import_cage_roi_folder(self, folder: Path | str | None = None):
-        """Import cage configuration from a CAGE ROI export run directory."""
+    def add_folder_to_group(self, row: int, folder: Path | str) -> int:
+        """Add every mouse found in `folder` to the group in `row`. Returns the number of mice added."""
+        folder = Path(folder)
+        mice = self._find_mouse_dirs(folder)
+        if not mice:
+            # e.g. experiment folder → recording folder → roi_* export → mouse folders
+            for run in self._find_roi_runs(folder):
+                mice.extend(self._find_mouse_dirs(run))
+        if mice:
+            entries = [self._store_path(self._mouse_target(m)) for m in mice]
+        elif folder.is_dir() and (any(folder.glob('*.npz')) or any(folder.glob('*.csv'))):
+            entries = [self._store_path(folder)]  # a folder of NPZ chunks or a single-mouse folder
+        else:
+            W.QMessageBox.warning(self, 'No mice found',
+                                  f'No mouse folders (with temperature_timeseries.csv or pixels/) found in:\n{folder}')
+            return 0
+        self._append_entries(row, entries)
+        return len(entries)
+
+    @staticmethod
+    def _find_roi_runs(folder: Path, depth: int = 2) -> list[Path]:
+        """Cage ROI export folders: `folder` itself, or subfolders up to `depth` levels down
+        (experiment folder → recording folder → roi_* export)."""
+        def is_run(p):
+            return (p / 'roi_config.json').is_file() or (p / 'manifest.json').is_file()
+        if is_run(folder):
+            return [folder]
+        level, found = [folder], []
+        for _ in range(depth):
+            nxt = []
+            for parent in level:
+                try:
+                    children = sorted(p for p in parent.iterdir() if p.is_dir())
+                except OSError:
+                    continue
+                for child in children:
+                    if child.name in ('pixels', 'video_parts'):
+                        continue
+                    (found if is_run(child) else nxt).append(child)
+            if found:
+                return found
+            level = nxt
+        return found
+
+    @classmethod
+    def _cages_for_run(cls, run_path: Path) -> list[dict]:
+        """Return [{'mouse_dir': Path, 'genotype': str}] for a Cage ROI export, matched to folders on disk."""
+        cages = []
+        for name, getter in (('roi_config.json', lambda d: d.get('cages', [])),
+                             ('manifest.json', lambda d: d.get('config', {}).get('cages', []))):
+            path = run_path / name
+            if cages or not path.is_file():
+                continue
+            try:
+                cages = getter(json.loads(path.read_text(encoding='utf-8'))) or []
+            except Exception:
+                cages = []
+
+        on_disk = cls._find_mouse_dirs(run_path) if run_path.is_dir() else []
+        result, used = [], set()
+        for c in cages:
+            mouse_dir = run_path / str(c.get('mouse_id', ''))
+            if c.get('mouse_id') and cls._is_mouse_dir(mouse_dir):
+                result.append({'mouse_dir': mouse_dir, 'genotype': (c.get('genotype') or 'WT').strip() or 'WT'})
+                used.add(mouse_dir)
+
+        # Mouse folders that do not match a configured cage (e.g. renamed after export)
+        leftovers = [m for m in on_disk if m not in used]
+        if leftovers:
+            genotypes = {(c.get('genotype') or '').strip() for c in cages} - {''}
+            only = genotypes.pop() if len(genotypes) == 1 else None
+            for m in leftovers:
+                genotype = only or ('WT' if 'wt' in m.name.lower() else 'Dravet')
+                result.append({'mouse_dir': m, 'genotype': genotype})
+        return result
+
+    def _table_has_entries(self) -> bool:
+        return any(self._row_entries(r) for r in range(self.table.rowCount()))
+
+    def import_cage_roi_folder(self, folder: Path | str | None = None, mode: str = 'ask'):
+        """Import mice from Cage ROI export(s). mode: 'ask' (if the table has entries), 'add' or 'replace'."""
         if not folder:
             start = self.input_dir.text() or str(Path.cwd())
-            folder = W.QFileDialog.getExistingDirectory(self, 'Select Cage ROI export folder', start)
+            folder = W.QFileDialog.getExistingDirectory(self, 'Select Cage ROI export or experiment folder', start)
             if not folder:
                 return
-        run_path = Path(folder).resolve()
-        config_path = run_path / 'roi_config.json'
-        manifest_path = run_path / 'manifest.json'
+        folder = Path(folder).resolve()
+        runs = self._find_roi_runs(folder) or [folder]
 
-        cages = []
-        if config_path.is_file():
-            try:
-                data = json.loads(config_path.read_text(encoding='utf-8'))
-                cages = data.get('cages', [])
-            except Exception:
-                pass
-        if not cages and manifest_path.is_file():
-            try:
-                data = json.loads(manifest_path.read_text(encoding='utf-8'))
-                cages = data.get('config', {}).get('cages', [])
-            except Exception:
-                pass
-
-        if not cages:
-            # Fallback: scan for mouse subdirectories with timeseries or pixels
-            subdirs = [p for p in run_path.iterdir()
-                       if p.is_dir() and ((p / 'temperature_timeseries.csv').is_file() or (p / 'pixels').is_dir())]
-            for sd in sorted(subdirs):
-                genotype = 'WT' if 'wt' in sd.name.lower() else 'Dravet'
-                cages.append({'mouse_id': sd.name, 'genotype': genotype})
-
-        if not cages:
+        mice = []
+        for run_path in runs:
+            mice.extend(self._cages_for_run(run_path))
+        if not mice:
             W.QMessageBox.warning(self, 'Invalid ROI run',
-                                  f'No cage selections found in {run_path.name}.\n'
+                                  f'No mouse folders found in {folder}.\n'
                                   'Select a run folder containing roi_config.json or mouse folders.')
             return
 
-        self._last_imported_roi_folder = run_path
-        self._last_imported_cages = cages
-        self.input_dir.setText(str(run_path))
-        self._update_table_from_cages()
+        if mode == 'ask':
+            mode = 'replace'
+            if self._table_has_entries():
+                box = W.QMessageBox(self)
+                box.setWindowTitle('Import Cage ROI export')
+                box.setText(f'Found {len(mice)} mice in {folder.name}.\n\n'
+                            'Add them to the groups already in the table (to combine data from several '
+                            'experiments or locations), or replace the table?')
+                add_btn = box.addButton('Add to table', W.QMessageBox.ButtonRole.AcceptRole)
+                replace_btn = box.addButton('Replace table', W.QMessageBox.ButtonRole.DestructiveRole)
+                box.addButton(W.QMessageBox.StandardButton.Cancel)
+                box.exec()
+                clicked = box.clickedButton()
+                if clicked is add_btn:
+                    mode = 'add'
+                elif clicked is not replace_btn:
+                    return
 
-    def _update_table_from_cages(self):
-        """Re-populate group table using the imported cages and current data mode."""
-        if not getattr(self, '_last_imported_cages', None):
-            return
-        run_path = self._last_imported_roi_folder
-        use_pixels = hasattr(self, 'mode_pixels') and self.mode_pixels.isChecked()
+        if mode == 'replace':
+            self.table.setRowCount(0)
+            self.input_dir.setText(str(runs[0] if len(runs) == 1 else folder))
+        self._last_imported_roi_folder = runs[0]
 
-        groups = {}
-        for c in self._last_imported_cages:
-            m_id = c['mouse_id']
-            genotype = c.get('genotype', 'WT').strip() or 'WT'
-            if use_pixels and (run_path / m_id / 'pixels').is_dir():
-                target = f"{m_id}/pixels"
-            elif (run_path / m_id / 'temperature_timeseries.csv').is_file():
-                target = f"{m_id}/temperature_timeseries.csv"
-            else:
-                target = m_id
-            groups.setdefault(genotype, []).append(target)
+        rows = {self.table.item(r, 0).text().strip(): r for r in range(self.table.rowCount())}
+        for m in mice:
+            genotype = normalize_genotype(m['genotype'])
+            if genotype not in rows:
+                self._add_group(genotype)
+                rows[genotype] = self.table.rowCount() - 1
+            self._append_entries(rows[genotype], [self._store_path(self._mouse_target(m['mouse_dir']))])
 
-        self.table.setRowCount(0)
-        for name, files in groups.items():
-            self._add_group(name, files)
+    def _apply_mode_to_table(self):
+        """Switch every mouse entry between temperature_timeseries.csv and pixels/ to match the data-source mode."""
+        use_pixels = self.mode_pixels.isChecked()
+        for row in range(self.table.rowCount()):
+            updated = []
+            for entry in self._row_entries(row):
+                path = self._entry_path(entry)
+                if path.name == 'temperature_timeseries.csv':
+                    mouse_dir = path.parent
+                elif path.name == 'pixels':
+                    mouse_dir = path.parent
+                elif self._is_mouse_dir(path):
+                    mouse_dir = path
+                else:
+                    updated.append(entry)
+                    continue
+                if use_pixels and (mouse_dir / 'pixels').is_dir():
+                    target = mouse_dir / 'pixels'
+                elif not use_pixels and (mouse_dir / 'temperature_timeseries.csv').is_file():
+                    target = mouse_dir / 'temperature_timeseries.csv'
+                else:
+                    updated.append(entry)
+                    continue
+                updated.append(self._store_path(target))
+            self.table.item(row, 1).setText('; '.join(updated))
 
     def _add_spin(self, form, key, label, minimum, maximum, default, saved):
         control = W.QSpinBox()
@@ -359,7 +553,18 @@ class GroupThermalPlotDialog(W.QDialog):
         if not filename.lower().endswith('.png'):
             filename += '.png'
 
-        start_time_str = self.start_time.time().toString('HH:mm')
+        exclusion_lines = [line.strip() for line in self.exclusions.toPlainText().splitlines()
+                           if line.strip() and not line.strip().startswith('#')]
+        try:
+            parse_exclusions(exclusion_lines, tz_str)
+        except ValueError as exc:
+            W.QMessageBox.warning(self, 'Invalid excluded period', str(exc))
+            return
+
+        if self.start_from_recording.isChecked():
+            start_time_str = 'recording'
+        else:
+            start_time_str = self.start_time.time().toString('HH:mm')
         on_time_str = self.lights_on.time().toString('HH:mm')
         off_time_str = self.lights_off.time().toString('HH:mm')
         win_hours = self.time_window.value()
@@ -375,6 +580,8 @@ class GroupThermalPlotDialog(W.QDialog):
             'TIMEZONE': tz_str,
             'BIN_MINUTES': self.controls['bin_minutes'].value(),
             'MATCH_COMMON_SUPPORT': self.match_common.isChecked(),
+            'SUBTRACT_CAGE_FLOOR': self.subtract_floor.isChecked(),
+            'EXCLUDE_PERIODS': exclusion_lines,
             'OUTPUT_DIR': self.output_dir.text().strip() or None,
             'OUTPUT_FILENAME': filename,
             'DPI': DEFAULT_PLOT_SETTINGS['DPI'],

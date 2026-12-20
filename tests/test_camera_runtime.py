@@ -411,3 +411,62 @@ def test_optional_frame_rate_nodes_and_required_camera_settings(optional_node, a
     assert writes == expected
     assert lifecycle == ['init', 'begin']
     assert record['initialized'] is True and record['acquiring'] is True and record['serial'] == 'serial'
+
+
+def test_flir_acquisition_frame_rate_enabled_sfnc_v2_fallback():
+    """Verify that cameras exposing SFNC v2 'AcquisitionFrameRateEnabled' (e.g. Blackfly S) are configured at 30 FPS."""
+    writes = []
+
+    class Node:
+        def __init__(self, name):
+            self.name = name
+
+        def GetEntryByName(self, name):
+            return SimpleNamespace(GetValue=lambda: name)
+
+        def SetValue(self, value):
+            writes.append((self.name, value))
+
+        SetIntValue = SetValue
+
+        def GetValue(self):
+            return 30.0
+
+    nodes_dict = {
+        'TriggerMode': Node('TriggerMode'),
+        'AcquisitionFrameRateEnable': None,  # Simulates missing SFNC v1 node
+        'AcquisitionFrameRateEnabled': Node('AcquisitionFrameRateEnabled'),  # SFNC v2 node
+        'AcquisitionFrameRate': Node('AcquisitionFrameRate'),
+        'ExposureAuto': Node('ExposureAuto'),
+        'ExposureTime': Node('ExposureTime'),
+        'StreamBufferHandlingMode': Node('StreamBufferHandlingMode'),
+    }
+
+    camera = SimpleNamespace(
+        Init=lambda: None, BeginAcquisition=lambda: None,
+        TLDevice=SimpleNamespace(DeviceSerialNumber=SimpleNamespace(GetValue=lambda: 'serial123')),
+        GetNodeMap=lambda: SimpleNamespace(GetNode=lambda name: nodes_dict.get(name)),
+        GetTLStreamNodeMap=lambda: SimpleNamespace(GetNode=lambda name: nodes_dict.get(name)))
+    sdk = SimpleNamespace(CEnumerationPtr=lambda node: node, CBooleanPtr=lambda node: node,
+                          CFloatPtr=lambda node: node, IsWritable=lambda node: True,
+                          IsAvailable=lambda node: True)
+    record = dict(cam=camera, initialized=False, acquiring=False)
+    camera_runtime._configure_flir_camera(sdk, record)
+
+    assert ('AcquisitionFrameRateEnabled', True) in writes
+    assert ('AcquisitionFrameRate', 30.0) in writes
+    assert record['fps'] == 30.0
+
+
+def test_flir_writer_fps_isolation(tmp_path):
+    """Verify that FlirWriter maintains 30.0 FPS even when a take starts with 1.0 Hz seek FPS."""
+    from ultramic_studio.recorder.storage import FlirWriter
+    core = SimpleNamespace(coordinator=SimpleNamespace(segment_update=lambda s: None))
+    writer = FlirWriter(core, tmp_path, 0)
+    assert writer.fps == 30.0
+
+    # Start take item has seek_fps = 1.0 at index 5
+    item = ('start_take', 1, False, 'calib', 900.0, 1.0)
+    writer.start(item)
+    assert writer.fps == 30.0
+

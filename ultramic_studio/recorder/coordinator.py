@@ -18,10 +18,10 @@ from ultramic_studio.recorder.health import CameraHealth
 from ultramic_studio.recorder.reliability import (FrameBuffer, RecordingJournal, MIN_FREE_BYTES,
                                 frame_stream, frame_time, frame_take, log)
 from ultramic_studio.recorder.cameras.calibration import get_seek_calibration
-from ultramic_studio.recorder.audio_output import finish_mp3
+from ultramic_studio.recorder.audio_output import complete_mp3_parts, finish_mp3
 from ultramic_studio.recorder.take_reporting import collect_audio_report, new_take_report
-from ultramic_studio.core import atomic_json, safe_label, utc_now
-from ultramic_studio.export import export_mp3
+from ultramic_studio.core import MAX_SEGMENT_SECONDS, TIME_EXPANSIONS, atomic_json, safe_label, utc_now
+from ultramic_studio.mp3_chunks import PARTS_FOLDER, repair_mp3_chunks, take_stem
 
 
 class RecordingCoordinator(CameraHealth):
@@ -41,6 +41,8 @@ class RecordingCoordinator(CameraHealth):
         self._run_mode = None
         self._audio_staging = None
         self.seek_ready = False
+        # False only for a Cameras + microphone take that started without Seek.
+        self.take_uses_seek = True
         self.take_number = 0
         self.take = None
         self.audio = None
@@ -58,7 +60,9 @@ class RecordingCoordinator(CameraHealth):
         self.next_shutter_ns = None
         self.options = dict(label='session', output=str(Path.cwd()), sample_mode='custom',
                             sample_hz=1.0, microphone=False, recording_mode='combined',
-                            seek_calibration='none', video_segment_seconds=900.0)
+                            seek_calibration='none', video_segment_seconds=900.0,
+                            # WAV and MP3 parts split together; 10x MP3 keeps the ultrasound audible.
+                            audio_chunk_seconds=30, audio_mp3_speed=10)
         self.connect_done = threading.Event()
         self.connect_done.set()
         self.prepare_done = threading.Event()
@@ -97,6 +101,11 @@ class RecordingCoordinator(CameraHealth):
                 raise ValueError('Seek sampling rate must be positive.')
             if not math.isfinite(updated['video_segment_seconds']) or updated['video_segment_seconds'] <= 0:
                 raise ValueError('Video part duration must be positive.')
+            chunk = updated['audio_chunk_seconds']
+            if not math.isfinite(chunk) or not 1 <= chunk <= MAX_SEGMENT_SECONDS:
+                raise ValueError(f'Audio chunk length must be between 1 and {MAX_SEGMENT_SECONDS} seconds.')
+            if updated['audio_mp3_speed'] not in TIME_EXPANSIONS:
+                raise ValueError('MP3 speed must be 10 (10x slower, keeps ultrasound) or 1 (normal speed).')
             get_seek_calibration(updated['seek_calibration'])
             self.options = updated
             self.core.seek_sample_mode = updated['sample_mode']
@@ -192,8 +201,14 @@ class RecordingCoordinator(CameraHealth):
             return False
         mode = self.options['recording_mode']
         cameras = {'microphone_mp3': True, 'seek_only': self.seek_ready,
-                   'flir_mp4': bool(self.flir_cams), 'combined': self.cameras_ready}[mode]
+                   'flir_mp4': bool(self.flir_cams),
+                   'combined': self.cameras_ready or self.flir_microphone_fallback()}[mode]
         return cameras and (not self.options['microphone'] or self._audio_ready())
+
+    def flir_microphone_fallback(self):
+        """Cameras + microphone records FLIR + microphone when Seek is not connected."""
+        return (self.options['recording_mode'] == 'combined' and self.options['microphone']
+                and not self.seek_ready and bool(self.flir_cams))
 
     def _check_ready(self):
         if self.roi_export_active:
@@ -218,7 +233,8 @@ class RecordingCoordinator(CameraHealth):
         self._check_ready()
         if self._writer_unhealthy or self._recovery_busy():
             raise RuntimeError('Wait for camera cleanup before starting another take.')
-        if (self.options['recording_mode'] in ('combined', 'seek_only') and
+        self.take_uses_seek = not self.flir_microphone_fallback()
+        if (self.options['recording_mode'] in ('combined', 'seek_only') and self.take_uses_seek and
                 self.options['sample_mode'] == 'after_shutter' and self.shutter_settings['automatic']):
             raise RuntimeError('After shutter request sampling requires Custom shutter mode. Apply shutter first.')
         self.shutter_gate.cancel()
@@ -252,6 +268,12 @@ class RecordingCoordinator(CameraHealth):
             shutter_settings=self.shutter_settings, requested_utc=utc_now(),
             audio_demo=bool(self.audio and self.audio.config.demo and self.options['microphone']),
             camera_demo=bool(getattr(self.core, 'demo', False)), flir_cams=self.flir_cams)
+        self.take['seek_included'] = self.take_uses_seek
+        if not self.take_uses_seek:
+            self.take['start_reference'] = 'flir'
+            self.take['timing_note'] = ('Seek was not connected, so this take has FLIR + microphone only. '
+                                        'Offsets labelled "from Seek" are measured from the first FLIR frame. '
+                                        + self.take['timing_note'])
         self._last_flir_ids = {}
         self._last_seek_ns = None
         self.next_seek_ns = None
@@ -266,6 +288,9 @@ class RecordingCoordinator(CameraHealth):
         self.core.ui_events.put(('recording_pending',))
         if self.options['recording_mode'] == 'microphone_mp3':
             self._begin_at(request_ns, 'microphone')
+        if not self.take_uses_seek:
+            self._event('SEEK_SKIPPED', 'seek', dict(reason='Seek not connected; recording FLIR + microphone.'))
+            self.core.ui_events.put(('message', 'Seek not connected: recording FLIR + microphone only.'))
         # The first post-click callback can run while Qt reads the controls.
         # Retain a few live frames so that this race cannot move the reference.
         for snap in tuple(self.recent_seek):
@@ -351,14 +376,25 @@ class RecordingCoordinator(CameraHealth):
 
     def _activate_audio(self):
         if self.take['microphone_enabled'] and self.take['audio_status'] == 'pending':
-            destination = self.run_dir / 'microphone' / f'take{self.take_number:02d}'
-            if self.take['recording_mode'] == 'microphone_mp3':
+            mic_only = self.take['recording_mode'] == 'microphone_mp3'
+            if mic_only:
+                # The WAV stays in private staging until Stop verifies every MP3 part against it.
                 self._audio_staging = Path(tempfile.mkdtemp(prefix='.audio_', dir=self.run_dir))
                 destination = self._audio_staging / 'capture'
+                mp3_dir = self.run_dir
+            else:
+                destination = self.run_dir / 'microphone' / f'take{self.take_number:02d}'
+                mp3_dir = destination / PARTS_FOLDER if self.audio.config.auto_mp3 else None
             self.take['audio_path'] = str(destination.relative_to(self.run_dir))
+            self.take['audio_chunk_seconds'] = self.options['audio_chunk_seconds']
+            if mp3_dir is not None:
+                self.take['mp3_time_expansion'] = self.options['audio_mp3_speed']
             self.audio.config.label = self.take['label']
             future = self.audio.start_at(self.take_number, self.take['shared_start_monotonic_ns'], destination,
-                                         pre_seconds=0 if self.take['recording_mode'] == 'microphone_mp3' else None)
+                                         pre_seconds=0 if mic_only else None,
+                                         segment_seconds=self.options['audio_chunk_seconds'], mp3_dir=mp3_dir,
+                                         mp3_stem=take_stem(self.take_number),
+                                         mp3_time_expansion=self.options['audio_mp3_speed'])
             self.take['audio_status'] = 'requested'
             # Only inspect a completed future here; frame callbacks never wait.
             future.add_done_callback(self._audio_command_done)
@@ -391,7 +427,7 @@ class RecordingCoordinator(CameraHealth):
                 self.recent_seek.append(snap)
             if self.options['recording_mode'] not in ('combined', 'seek_only'):
                 return
-            if not self.is_recording or received_ns < self.take['request_monotonic_ns']:
+            if not self.is_recording or not self.take_uses_seek or received_ns < self.take['request_monotonic_ns']:
                 return
             if self.options['sample_mode'] == 'after_shutter':
                 metadata = self.shutter_gate.consume(received_ns, self.take_number,
@@ -438,7 +474,9 @@ class RecordingCoordinator(CameraHealth):
                 return
             if self.options['recording_mode'] in ('microphone_mp3', 'seek_only'):
                 return
-            if (self.is_recording and self.options['recording_mode'] == 'flir_mp4'
+            flir_starts_take = (self.options['recording_mode'] == 'flir_mp4' or
+                                (self.options['recording_mode'] == 'combined' and not self.take_uses_seek))
+            if (self.is_recording and flir_starts_take
                     and received_ns >= self.take['request_monotonic_ns']
                     and self.take['shared_start_monotonic_ns'] is None):
                 self._begin_at(received_ns, 'flir')
@@ -553,6 +591,8 @@ class RecordingCoordinator(CameraHealth):
                 self._collect_audio_report()
                 if self.take['recording_mode'] == 'microphone_mp3' and not self.take['errors']:
                     self._finish_mp3()
+                elif self.take.get('mp3_time_expansion') and self.take['audio_status'] == 'complete':
+                    self._complete_mp3_parts()
             except Exception as exc:
                 self.take['errors'].append(str(exc))
             with self.lock:
@@ -562,7 +602,7 @@ class RecordingCoordinator(CameraHealth):
                 self.staged.clear()
                 self._flush_drops()
                 expected = ['seek'] + [f"flir_cam{cam['index']}" for cam in self.flir_cams]
-                if self.take['recording_mode'] == 'flir_mp4':
+                if self.take['recording_mode'] == 'flir_mp4' or not self.take.get('seek_included', True):
                     expected.remove('seek')
                 elif self.take['recording_mode'] == 'seek_only':
                     expected = ['seek']
@@ -600,11 +640,24 @@ class RecordingCoordinator(CameraHealth):
                 self.state = 'idle'
                 self.finished.set()
                 self.core.ui_events.put(('recording_saved', str(self.run_dir), self.take['status'],
-                                         deepcopy(self.take), bool(self.audio and self.audio.config.auto_mp3)))
+                                         deepcopy(self.take)))
+
+    def _mp3_encoder(self):
+        return self.audio.stopped_mp3_parts(self.take_number) if self.audio else None
 
     def _finish_mp3(self):
-        if finish_mp3(self.take, self.run_dir, self.take_number, self._audio_staging, encode=export_mp3):
+        if finish_mp3(self.take, self.run_dir, self._audio_staging, encoder=self._mp3_encoder(),
+                      repair=repair_mp3_chunks):
             self._audio_staging = None
+
+    def _complete_mp3_parts(self):
+        """Cameras + microphone: the WAV is the record, so an MP3 failure only marks the listening copy."""
+        try:
+            complete_mp3_parts(self.take, self.run_dir, encoder=self._mp3_encoder(), repair=repair_mp3_chunks)
+            self.take['mp3_status'] = 'complete'
+        except Exception as exc:
+            log.exception('Completing MP3 parts for take %s', self.take_number)
+            self.take['mp3_status'] = f'error: {exc}. Use "Rebuild MP3 parts from WAV".'
 
     def _collect_audio_report(self):
         collect_audio_report(self.take, self.run_dir)
@@ -726,7 +779,8 @@ class RecordingCoordinator(CameraHealth):
             self._last_shutter_tick_ns = time.perf_counter_ns()
             if self.options['sample_mode'] != 'after_shutter':
                 return False
-            if not self.is_recording or self.options['recording_mode'] not in ('combined', 'seek_only'):
+            if (not self.is_recording or not self.take_uses_seek
+                    or self.options['recording_mode'] not in ('combined', 'seek_only')):
                 return True
             if self._health('seek')['state'] in ('recovering', 'disconnected'):
                 return True

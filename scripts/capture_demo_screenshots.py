@@ -16,6 +16,7 @@ def main():
     import numpy as np
     from PySide6 import QtCore, QtGui, QtWidgets
     from ultramic_studio import gui
+    from ultramic_studio.settings import redirect_settings
     from camera_demo import DemoCameraCore
     from unified_gui import UnifiedWindow
 
@@ -48,9 +49,7 @@ def main():
             patch.object(gui, 'list_devices', return_value=[]), \
             patch('serial.tools.list_ports.comports', return_value=[]):
         temp = Path(temporary)
-        QtCore.QSettings.setDefaultFormat(QtCore.QSettings.Format.IniFormat)
-        for scope in (QtCore.QSettings.Scope.UserScope, QtCore.QSettings.Scope.SystemScope):
-            QtCore.QSettings.setPath(QtCore.QSettings.Format.IniFormat, scope, str(temp / 'settings'))
+        redirect_settings(temp / 'settings')
         window = gui.MainWindow()
         try:
             window.output.setText(str(temp / 'recordings'))

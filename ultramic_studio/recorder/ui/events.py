@@ -4,6 +4,8 @@ from __future__ import annotations
 import queue
 from pathlib import Path
 
+from ultramic_studio.mp3_chunks import SPEEDS
+
 
 def handle_camera_events(win) -> None:
     """Drain and dispatch all pending core UI events for the recorder window."""
@@ -51,6 +53,8 @@ def _on_cameras_connected(win, camera_list: list[dict]) -> None:
         if key not in win._preview_labels:
             win._add_camera_panel(key, f"FLIR {camera['index']} · {camera['serial']}", index)
     win.log(win.camera_status.text())
+    if getattr(win.controller, 'flir_microphone_fallback', lambda: False)():
+        win.log('Seek not connected: Cameras + microphone will record FLIR + microphone only.')
 
 
 def _on_connect_error(win, error_msg: str) -> None:
@@ -77,13 +81,21 @@ def _on_recording_saved(win, event: tuple) -> None:
         win._show_notice(win._last_result + '. Check diagnostics and the take report.',
                          'error' if status == 'error' else 'warning')
     win.log(f"Take {take['take_id']}: {status}. Folder: {run_dir}")
+    if take.get('mp3_first_part'):
+        win._last_mp3 = Path(run_dir) / take['mp3_first_part']
+        speed = SPEEDS[10 if take.get('mp3_time_expansion') == 10 else 1][0]
+        rebuilt = take.get('mp3_parts_rebuilt', 0)
+        win.log(f"{take['mp3_parts']} MP3 parts ({speed}) ready in {win._last_mp3.parent}" +
+                (f'; {rebuilt} rebuilt from WAV.' if rebuilt else '.'))
+    if str(take.get('mp3_status', '')).startswith('error'):
+        win._show_notice(f"Take {take['take_id']}: WAV saved, but MP3 parts are incomplete. "
+                         'Use View ▸ Rebuild MP3 parts from WAV.', 'warning')
+        win.log('MP3 parts ' + take['mp3_status'])
     if take.get('recording_mode', 'combined') != 'combined':
         win.sync_summary.setText(f"Take {take['take_id']}: {status}. Folder: {run_dir}")
         win.sync_summary.setToolTip('')
-        if take.get('mp3_path'):
-            win._last_mp3 = Path(run_dir) / take['mp3_path']
+        if take.get('mp3_first_part'):
             win.last_session = None
-            win.log(f'Normal-speed MP3 ready: {win._last_mp3}')
         for error in take.get('errors', []):
             win.log(error)
         return
@@ -91,14 +103,15 @@ def _on_recording_saved(win, event: tuple) -> None:
     parts = [f"{name}: {item['offset_from_seek_ns'] / 1e6:+.3f} ms" +
              (' (estimate)' if name == 'microphone' else '')
              for name, item in take.get('first_streams', {}).items()]
-    win.sync_summary.setText('First saved offsets from Seek — ' + ' | '.join(parts) +
+    reference = 'Seek' if take.get('seek_included', True) else 'FLIR (no Seek)'
+    win.sync_summary.setText(f'First saved offsets from {reference} — ' + ' | '.join(parts) +
                              f". Report: take{take['take_id']:02d}_sync.json")
     win.sync_summary.setToolTip(take.get('timing_note', ''))
     if status == 'complete' and take.get('audio_path'):
+        # MP3 parts were written during the take; a whole-take MP3 is only made on request.
         win.last_session = Path(run_dir) / take['audio_path']
-        win._last_mp3 = None
-        if len(event) > 4 and event[4]:
-            win.queue_export(win.last_session)
+        if not take.get('mp3_first_part'):
+            win._last_mp3 = None
 
 
 def _on_device_error(win, kind: str, event: tuple) -> None:
@@ -106,7 +119,11 @@ def _on_device_error(win, kind: str, event: tuple) -> None:
     win._show_notice(message, 'error')
     mode = win.controller.options['recording_mode']
     seek_error = kind == 'seek_disconnected' or str(message).startswith('Seek')
-    if kind == 'writer_error' or mode == 'combined' or (mode == 'flir_mp4' and not seek_error) or (mode == 'seek_only' and seek_error):
+    # A take that started without Seek keeps recording FLIR + microphone through Seek errors.
+    if (mode == 'combined' and seek_error and kind != 'writer_error'
+            and not getattr(win.controller, 'take_uses_seek', True) and getattr(win.controller, 'is_recording', False)):
+        win.log(str(message))
+    elif kind == 'writer_error' or mode == 'combined' or (mode == 'flir_mp4' and not seek_error) or (mode == 'seek_only' and seek_error):
         win.controller.fault(str(message))
     else:
         win.log(str(message))

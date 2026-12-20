@@ -7,14 +7,42 @@ import uuid
 import wave
 from pathlib import Path
 
-from .core import atomic_json, utc_now
+from .core import TIME_EXPANSIONS, atomic_json, utc_now
+
+
+def _check_time_expansion(time_expansion: int) -> None:
+    if time_expansion not in TIME_EXPANSIONS:
+        raise ValueError('Time expansion must be 1 (normal speed) or 10.')
+
+
+def make_encoder(rate: int, time_expansion: int, quality: int = 2):
+    """LAME encoder for 200 kHz PCM: 10x plays ultrasound 10 times slower and lower."""
+    import lameenc
+    _check_time_expansion(time_expansion)
+    encoder = lameenc.Encoder()
+    encoder.set_in_sample_rate(rate // time_expansion)
+    encoder.set_out_sample_rate(44_100)  # LAME performs final audible resampling.
+    encoder.set_channels(1)
+    encoder.set_bit_rate(128)
+    encoder.set_quality(quality)
+    encoder.silence()
+    return encoder
+
+
+def publish(temporary: Path, destination: Path) -> None:
+    """Move a finished file into place, never overwriting one that appeared meanwhile."""
+    with destination.open("xb"):  # exclusive reservation
+        pass
+    try:
+        os.replace(temporary, destination)
+    except BaseException:
+        destination.unlink(missing_ok=True)
+        raise
 
 
 def export_mp3(wav_paths: list[Path], destination: Path, progress=None, *,
                time_expansion: int = 10, write_metadata: bool = True) -> Path:
-    import lameenc
-    if time_expansion not in (1, 10):
-        raise ValueError('Time expansion must be 1 (normal speed) or 10.')
+    _check_time_expansion(time_expansion)
     if not wav_paths:
         raise ValueError("No WAV audio exists in this recording.")
     if destination.exists():
@@ -32,16 +60,9 @@ def export_mp3(wav_paths: list[Path], destination: Path, progress=None, *,
             total += w.getnframes()
     if not total:
         raise ValueError("The selected recording contains no audio samples.")
-    encoder = lameenc.Encoder()
-    encoder.set_in_sample_rate(rate // time_expansion)
-    encoder.set_out_sample_rate(44_100)  # LAME performs final audible resampling.
-    encoder.set_channels(1)
-    encoder.set_bit_rate(128)
-    encoder.set_quality(2)
-    encoder.silence()
+    encoder = make_encoder(rate, time_expansion)
     temporary = destination.with_name(destination.name + "." + uuid.uuid4().hex[:10] + ".partial")
     count = 0
-    reserved = False
     try:
         with temporary.open("xb") as out:
             for path in wav_paths:
@@ -54,16 +75,9 @@ def export_mp3(wav_paths: list[Path], destination: Path, progress=None, *,
             out.write(encoder.flush())
             out.flush()
             os.fsync(out.fileno())
-        # Exclusive reservation avoids overwriting a file created during export.
-        with destination.open("xb"):
-            pass
-        reserved = True
-        os.replace(temporary, destination)
-        reserved = False
+        publish(temporary, destination)
     except Exception:
         temporary.unlink(missing_ok=True)
-        if reserved:
-            destination.unlink(missing_ok=True)
         raise
     if write_metadata:
         atomic_json(destination.with_suffix(".mp3.json"), {

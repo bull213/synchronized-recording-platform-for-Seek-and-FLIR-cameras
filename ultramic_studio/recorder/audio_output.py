@@ -1,29 +1,45 @@
-"""Finalize microphone-only output without owning recording state or threads."""
+"""Finalize a take's MP3 parts without owning recording state or threads."""
 from __future__ import annotations
 
-import json
+import os
 import shutil
+from pathlib import Path
+
+from ultramic_studio.mp3_chunks import rebuilt_count, repair_mp3_chunks, verify_mp3_parts
+
+# The live encoder may still hold up to 30 s of audio when Stop arrives.
+ENCODER_WAIT_SECONDS = 120
 
 
-def finish_mp3(take, run_dir, take_number, audio_staging, *, encode):
-    """Export the take and remove its private staging directory on success.
+def complete_mp3_parts(take, run_dir, *, encoder=None, repair=repair_mp3_chunks):
+    """Rebuild any missing or stale MP3 part from its WAV, verify all parts, and report them in the take.
 
-    Return whether a session was finalized. The supplied take remains the
-    coordinator's live report, including the path recorded before cleanup.
+    `encoder` is the take's live LiveMp3Chunks: repair starts only once it has finished.
+    """
+    if encoder is not None and not encoder.join(ENCODER_WAIT_SECONDS):
+        raise RuntimeError('The live MP3 encoder is still writing these parts.')
+    session = run_dir / take['audio_path']
+    parts = repair(session)
+    folder = verify_mp3_parts(session, parts)
+    mp3_dir = Path(os.path.relpath(folder, run_dir)).as_posix()
+    take.update(mp3_dir=mp3_dir, mp3_parts=len(parts), mp3_parts_rebuilt=rebuilt_count(parts),
+                mp3_first_part=(Path(mp3_dir) / parts[0]['file']).as_posix() if parts else None)
+    return folder
+
+
+def finish_mp3(take, run_dir, audio_staging, *, encoder=None, repair=repair_mp3_chunks):
+    """Complete a microphone-only take's MP3 parts and remove its private WAV staging folder.
+
+    The WAV is deleted only after every part is verified against it; any failure
+    keeps it for "Rebuild MP3 parts from WAV". Return whether a session was finalized.
     """
     if 'audio_path' not in take:
         return False
-    session = run_dir / take['audio_path']
-    meta = json.loads((session / 'session.json').read_text(encoding='utf-8'))
-    wavs = [session / item['file'] for item in meta['segments']]
-    if any(path.resolve().parent != session.resolve() for path in wavs):
-        raise ValueError('Invalid audio segment path.')
-    target = run_dir / f'microphone_take{take_number:02d}.mp3'
     try:
-        encode(wavs, target, time_expansion=1, write_metadata=False)
+        complete_mp3_parts(take, run_dir, encoder=encoder, repair=repair)
     except Exception as exc:
-        raise RuntimeError(f'MP3 export failed; recoverable WAV retained at {session}: {exc}') from exc
-    take['mp3_path'] = target.name
+        raise RuntimeError('MP3 parts could not be completed; recoverable WAV retained at '
+                           f'{run_dir / take["audio_path"]}: {exc}') from exc
     staging = audio_staging.resolve()
     if staging.parent != run_dir.resolve() or not staging.name.startswith('.audio_'):
         raise RuntimeError('Unexpected temporary audio directory; retained for recovery.')

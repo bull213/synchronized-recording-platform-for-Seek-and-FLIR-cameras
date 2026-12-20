@@ -187,6 +187,11 @@ class _CameraVideoWriter:
 class FlirWriter(_CameraVideoWriter):
     def __init__(self, core, root, index):
         super().__init__(core, root, f'flir_cam{index}', f'flir_log_cam{index}.csv', FLIR_COLUMNS)
+        self.fps = 30.0
+
+    def start(self, item):
+        super().start(item)
+        self.fps = 30.0
 
     def write(self, item):
         _, idx, fid, device_ns, wall, data, received, t0, take_id, generation = item

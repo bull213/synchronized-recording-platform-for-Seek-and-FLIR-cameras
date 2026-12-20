@@ -25,6 +25,10 @@ from typing import Any
 from . import __version__
 
 
+MAX_SEGMENT_SECONDS = 1800      # longest WAV (and MP3) part
+TIME_EXPANSIONS = (1, 10)       # MP3 speed: normal, or 10x slower to keep ultrasound
+
+
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="microseconds")
 
@@ -71,18 +75,29 @@ class RecordingConfig:
     auto_mp3: bool = True
     device: dict[str, Any] = field(default_factory=dict)
     demo: bool = False
+    # When set, each WAV part also gets a live-encoded MP3 part in this folder.
+    mp3_dir: Path | None = None
+    mp3_stem: str = "microphone"
+    mp3_time_expansion: int = 10
 
     def validate(self) -> None:
         if self.rate != 200_000:
             raise ValueError("This build is configured for the Ultramic 200K: 200,000 samples/s.")
         if not 0 <= self.pre_seconds <= 5:
             raise ValueError("Pre-trigger must be between 0 and 5 seconds.")
-        if not 1 <= self.segment_seconds <= 1800:
-            raise ValueError("WAV segments must be between 1 and 1800 seconds.")
+        if not 1 <= self.segment_seconds <= MAX_SEGMENT_SECONDS:
+            raise ValueError(f"WAV segments must be between 1 and {MAX_SEGMENT_SECONDS} seconds.")
+        if self.mp3_time_expansion not in TIME_EXPANSIONS:
+            raise ValueError("MP3 time expansion must be 1 (normal speed) or 10.")
 
 
 class SessionWriter:
     """Owns disk files. Only the capture worker may call this object."""
+
+    # session.json is also rewritten whenever a WAV part opens, so a crash
+    # always leaves a manifest that names every part on disk.
+    MANIFEST_SECONDS = 10
+    _clock = staticmethod(time.monotonic)
 
     def __init__(self, config: RecordingConfig, boundary: int, pre: list[AudioBlock],
                  trigger: dict, label: str | None = None, destination: Path | None = None):
@@ -101,10 +116,11 @@ class SessionWriter:
         self.segment_frames = 0
         self.segment_limit = config.rate * config.segment_seconds
         self.segments: list[dict] = []
-        self.last_sync = time.monotonic()
+        self.last_sync = self.last_manifest = self._clock()
         self.closed = False
         self.events = None
         self.blocks = None
+        self.mp3 = None
         self.meta = {
             "software": "Ultramic Studio", "software_version": __version__,
             "status": "recording", "created_utc": utc_now(), "demo": config.demo,
@@ -123,18 +139,36 @@ class SessionWriter:
             "mp3_note": "Optional 10x time-expanded listening copy. WAV is the unmodified analysis source.",
         }
         try:
+            if config.mp3_dir is not None:
+                self._start_mp3_parts()
             self.events = (self.path / "events.jsonl").open("w", encoding="utf-8", buffering=1)
             self.blocks = (self.path / "audio_blocks.csv").open("w", encoding="utf-8", newline="")
             self.block_csv = csv.writer(self.blocks)
             self.block_csv.writerow(["stream_sample", "file_sample", "frames", "adc_time_seconds",
                                      "callback_time_seconds", "host_received_monotonic_ns"])
-            atomic_json(self.path / "session.json", self.meta)
+            self._save_manifest()
             for block in pre:
                 self.write(block)
             self.event("START", trigger, boundary)
         except Exception:
             self.close("error", "Could not initialize the recording files.")
             raise
+
+    def _start_mp3_parts(self) -> None:
+        from .mp3_chunks import PARTS_LOG, LiveMp3Chunks
+        config = self.config
+        try:
+            mp3_dir = os.path.relpath(config.mp3_dir, self.path)
+        except ValueError:  # Another drive: keep the absolute path.
+            mp3_dir = str(config.mp3_dir)
+        self.meta.update(
+            mp3_dir=mp3_dir, mp3_stem=config.mp3_stem, mp3_time_expansion=config.mp3_time_expansion,
+            mp3_part_seconds=config.segment_seconds, mp3_log=PARTS_LOG,
+            mp3_note=(f"Each WAV part has a matching {config.mp3_time_expansion}x MP3 part encoded during "
+                      "recording. A part is final once renamed from .partial.mp3 to .mp3. "
+                      "WAV is the unmodified analysis source."))
+        self.mp3 = LiveMp3Chunks(config.mp3_dir, config.mp3_stem, rate=config.rate,
+                                 time_expansion=config.mp3_time_expansion, log_path=self.path / PARTS_LOG)
 
     def _open_segment(self) -> None:
         index = len(self.segments) + 1
@@ -144,8 +178,18 @@ class SessionWriter:
         self.wave.setparams((1, 2, self.config.rate, 0, "NONE", "not compressed"))
         self.segment_frames = 0
         self.segments.append({"file": name, "first_file_sample": self.total, "samples": 0})
+        if self.mp3 is not None:
+            self.mp3.begin(index, self.total, name)
+        self._save_manifest()
+
+    def _save_manifest(self) -> None:
+        self.meta["recorded_samples"] = self.total
+        atomic_json(self.path / "session.json", self.meta)
+        self.last_manifest = self._clock()
 
     def _close_segment(self) -> None:
+        if self.wave is not None and self.mp3 is not None:
+            self.mp3.end(len(self.segments))
         try:
             if self.wave is not None:
                 self.wave.close()
@@ -174,20 +218,24 @@ class SessionWriter:
                 self._open_segment()
             n = min(block.frames - offset, self.segment_limit - self.segment_frames)
             # writeframes (not writeframesraw) updates the WAV header every block.
-            self.wave.writeframes(block.pcm[2 * offset:2 * (offset + n)])
+            data = block.pcm[2 * offset:2 * (offset + n)]
+            self.wave.writeframes(data)
+            if self.mp3 is not None:
+                self.mp3.write(data)
             self.total += n
             self.segment_frames += n
             self.segments[-1]["samples"] = self.segment_frames
             offset += n
             if self.segment_frames == self.segment_limit:
                 self._close_segment()
-        if time.monotonic() - self.last_sync >= 1:
+        now = self._clock()
+        if now - self.last_sync >= 1:
             if self.raw:
                 self.raw.flush()
             self.blocks.flush()
-            self.meta["recorded_samples"] = self.total
-            atomic_json(self.path / "session.json", self.meta)
-            self.last_sync = time.monotonic()
+            if now - self.last_manifest >= self.MANIFEST_SECONDS:
+                self._save_manifest()
+            self.last_sync = now
             if shutil.disk_usage(self.path).free < 100_000_000:
                 raise OSError("Recording stopped: less than 100 MB free disk space.")
 
@@ -200,6 +248,9 @@ class SessionWriter:
             self._close_segment()
         except Exception as exc:
             failures.append(str(exc))
+        if self.mp3 is not None:
+            # Non-blocking: the encoder finishes queued audio on its own thread.
+            self.mp3.close()
         for handle in (self.events, self.blocks):
             if handle:
                 try:
@@ -207,10 +258,9 @@ class SessionWriter:
                 except Exception as exc:
                     failures.append(str(exc))
         self.meta.update(status="error" if error or failures else status,
-                         stopped_utc=utc_now(), recorded_samples=self.total,
-                         duration_seconds=self.total / self.config.rate)
+                         stopped_utc=utc_now(), duration_seconds=self.total / self.config.rate)
         self.meta["errors"].extend(([error] if error else []) + failures)
-        atomic_json(self.path / "session.json", self.meta)
+        self._save_manifest()
         return self.path
 
 

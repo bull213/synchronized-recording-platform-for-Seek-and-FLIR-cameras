@@ -416,8 +416,9 @@ def start_blackfly():
     except Exception:
         log.info('Spinnaker/PySpin loaded: %s', getattr(PySpin, '__file__', 'unknown path'))
     for camera in cams:
-        print(f"[FLIR] Camera {camera['index']} (serial {camera['serial']}) free-run acquisition started.")
-        log.info('FLIR %s serial=%s started', camera['index'], camera['serial'])
+        fps_info = f" at {camera.get('fps', 30.0):.2f} FPS" if 'fps' in camera else ""
+        print(f"[FLIR] Camera {camera['index']} (serial {camera['serial']}) free-run acquisition started{fps_info}.")
+        log.info('FLIR %s serial=%s started%s', camera['index'], camera['serial'], fps_info)
     return system, cam_list, cams
 
 # ----------------- WORKER THREADS -----------------

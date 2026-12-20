@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import csv
 import math
+import os
 import queue
 import time
 import wave
@@ -37,6 +38,57 @@ class TimedBlock:
                              b.callback_time, b.received_ns)
         return TimedBlock(clipped, self.first_ns + first * 5000,
                           self.source, self.clock_bracket_ns)
+
+
+def _reverse_lines(reader, chunk=65536):
+    """Yield (byte_offset, line) from the end of a binary file towards its start."""
+    pos = reader.seek(0, os.SEEK_END)
+    pending = b''
+    while pos > 0:
+        step = min(chunk, pos)
+        pos -= step
+        reader.seek(pos)
+        data = reader.read(step) + pending
+        parts = data.split(b'\n')
+        start = pos + len(data) + 1
+        for part in reversed(parts[1:]):
+            start -= len(part) + 1
+            if part.strip():
+                yield start, part
+        pending = parts[0]
+    if pending.strip():
+        yield 0, pending
+
+
+def _truncate_csv_tail(handle, samples):
+    """Drop timing rows at or after file sample `samples`; clip the row that straddles it.
+
+    Rows are written in file-sample order, so only the removed tail is read:
+    memory and time do not grow with the length of the take.
+    """
+    handle.flush()
+    cut = straddle = None
+    with open(handle.name, 'rb') as reader:
+        for start, raw in _reverse_lines(reader):
+            row = next(csv.reader([raw.decode('utf-8').rstrip('\r')]))
+            if row[1] == 'file_sample':
+                break
+            first = int(row[1])
+            if first >= samples:
+                cut = start
+                continue
+            if first + int(row[2]) > samples:
+                row[2] = str(samples - first)
+                cut, straddle = start, row
+            break
+    if cut is None:
+        return
+    # UTF-8 text streams carry no decoder state, so a byte offset is a valid position.
+    handle.seek(cut)
+    handle.truncate()
+    if straddle:
+        csv.writer(handle).writerow(straddle)
+    handle.flush()
 
 
 class AlignedSessionWriter(SessionWriter):
@@ -91,6 +143,9 @@ class AlignedSessionWriter(SessionWriter):
         samples = max(0, min(samples, self.total))
         if samples == self.total:
             return
+        if self.mp3 is not None and self.wave is not None:
+            # Trim the open MP3 part before it closes; a cut further back is repaired from WAV.
+            self.mp3.truncate(max(0, samples - self.segments[-1]['first_file_sample']))
         self._close_segment()
         kept = []
         for segment in self.segments:
@@ -111,22 +166,12 @@ class AlignedSessionWriter(SessionWriter):
                 kept.append(segment)
         self.segments[:] = kept
         self.total = samples
-        for handle, filename in ((self.blocks, 'audio_blocks.csv'),
-                                 (self.timing_file, 'audio_timing.csv')):
-            handle.flush()
-            path = self.path / filename
-            with path.open(newline='', encoding='utf-8') as reader:
-                rows = list(csv.reader(reader))
-            clipped = [rows[0]]
-            for row in rows[1:]:
-                if int(row[1]) >= samples:
-                    continue
-                row[2] = str(min(int(row[2]), samples - int(row[1])))
-                clipped.append(row)
-            handle.seek(0)
-            handle.truncate()
-            csv.writer(handle).writerows(clipped)
-            handle.flush()
+        for handle in (self.blocks, self.timing_file):
+            _truncate_csv_tail(handle, samples)
+
+
+# start_at options that override RecordingConfig fields for one take.
+TAKE_OPTIONS = ('pre_seconds', 'segment_seconds', 'mp3_dir', 'mp3_stem', 'mp3_time_expansion')
 
 
 class SynchronizedAudioEngine(RecorderEngine):
@@ -143,6 +188,7 @@ class SynchronizedAudioEngine(RecorderEngine):
         self.clock_anchors = []
         self.receipt_origin_ns = None
         self.latency_origin_ns = None
+        self._stopped_parts = (None, None)
         super().__init__(config, queue_blocks)
 
     def set_clock_mapping(self, offset_ns, bracket_ns, stream_time):
@@ -167,9 +213,23 @@ class SynchronizedAudioEngine(RecorderEngine):
             future.set_result({'ok': False, 'error': 'Audio command queue overflowed.'})
         return future
 
-    def start_at(self, take_id, t0_ns, output_dir, *, pre_seconds=None):
-        return self._submit('SYNC_START', take_id=take_id, target_ns=t0_ns,
-                            destination=str(output_dir), pre_seconds=pre_seconds)
+    def start_at(self, take_id, t0_ns, output_dir, *, pre_seconds=None, segment_seconds=None,
+                 mp3_dir=None, mp3_stem=None, mp3_time_expansion=None):
+        """Start a take; options given here override the RecordingConfig for this take only.
+
+        segment_seconds sets the WAV (and MP3) part length. With mp3_dir, every
+        WAV part also gets a live-encoded MP3 part there.
+        """
+        # Strings only: the request is also written to the take's events.jsonl.
+        return self._submit('SYNC_START', take_id=take_id, target_ns=t0_ns, destination=str(output_dir),
+                            pre_seconds=pre_seconds, segment_seconds=segment_seconds,
+                            mp3_dir=None if mp3_dir is None else str(mp3_dir), mp3_stem=mp3_stem,
+                            mp3_time_expansion=mp3_time_expansion)
+
+    def stopped_mp3_parts(self, take_id):
+        """The live MP3 encoder of the take that stopped last; join it before repairing its parts."""
+        take, parts = self._stopped_parts
+        return parts if take == take_id else None
 
     def stop_at(self, take_id, t1_ns):
         return self._submit('SYNC_STOP', take_id=take_id, target_ns=t1_ns)
@@ -248,8 +308,13 @@ class SynchronizedAudioEngine(RecorderEngine):
         skip = max(0, (target - chosen.first_ns + 4999) // 5000)
         boundary = chosen.block.start + skip
         destination = Path(info['destination'])
-        config = self.config if info.get('pre_seconds') is None else replace(
-            self.config, pre_seconds=info['pre_seconds'])
+        overrides = {key: info[key] for key in TAKE_OPTIONS if info.get(key) is not None}
+        if 'segment_seconds' in overrides:
+            overrides['segment_seconds'] = round(overrides['segment_seconds'])
+        if 'mp3_dir' in overrides:
+            overrides['mp3_dir'] = Path(overrides['mp3_dir'])
+        config = replace(self.config, **overrides)
+        config.validate()
         self.session = AlignedSessionWriter(config, boundary, info, destination)
         self.pending_start = None
         self.last_written = boundary
@@ -320,6 +385,7 @@ class SynchronizedAudioEngine(RecorderEngine):
         session, self.session = self.session, None
         session.event('ERROR' if error else 'STOP', info, self.last_written or self.cursor)
         path = session.close(error=error)
+        self._stopped_parts = (session.meta['take_id'], session.mp3)
         self.pending_stop = None
         self._update(recording=False, recorded_samples=session.total)
         self.notices.put({'type': 'saved', 'path': str(path), 'error': error,

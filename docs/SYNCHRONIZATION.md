@@ -86,13 +86,18 @@ session_YYYYMMDD_HHMMSS/
   seek_frames/s00001.png ...
   microphone/
     take01/
-      audio_0001.wav
+      audio_0001.wav                  # one part per Audio chunk length (default 30 s)
+      audio_0002.wav ...
       session.json
       events.jsonl
       audio_blocks.csv
       audio_timing.csv
+      mp3_parts.jsonl                 # samples and size of each finished MP3 part
+      mp3_parts/                      # when "Save MP3 parts while recording" is on
+        microphone_take01_part0001_10x.mp3
+        microphone_take01_part0002_10x.mp3 ...
       pretrigger.wav                 # only when requested history is available
-      listening_10x.mp3               # optional
+      listening_10x.mp3               # only if exported on request (View menu)
       listening_10x.mp3.json
     take02/ ...
 ```
@@ -108,7 +113,12 @@ are contiguous PCM segments starting at file sample zero for the shared take.
 Their `session.json` records the corresponding `first_stream_sample`, estimated
 start time, sample count, segment map, and status. Pre-trigger history is stored
 separately and records both the requested duration and actual available samples.
-Automatic MP3 export includes the main segments, excluding `pretrigger.wav`.
+MP3 parts hold exactly the samples of their WAV part (`audio_0007.wav` ↔
+`…_part0007_10x.mp3`), excluding `pretrigger.wav`. They are encoded while
+recording, so a crash leaves at most the last part as `….partial.mp3`; Stop or
+**View → Rebuild MP3 parts from WAV…** rebuilds any missing, partial or stale part
+from its WAV. The take report lists `audio_chunk_seconds`, `mp3_time_expansion`,
+`mp3_dir`, `mp3_parts` and `mp3_parts_rebuilt`.
 
 ## Check a recording
 

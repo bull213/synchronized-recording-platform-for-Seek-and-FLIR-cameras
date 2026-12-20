@@ -46,7 +46,7 @@ class CameraHealth:
         if mode == 'seek_only':
             return ['seek']
         names = [f"flir_cam{cam['index']}" for cam in self.flir_cams]
-        return (['seek'] if mode == 'combined' else []) + names
+        return (['seek'] if mode == 'combined' and self.take_uses_seek else []) + names
 
     def _ensure_monitor(self):
         if self._monitor is None:

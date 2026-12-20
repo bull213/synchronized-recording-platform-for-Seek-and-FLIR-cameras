@@ -12,15 +12,7 @@ from ultramic_studio.recorder.cameras.demo import DemoCameraCore
 from ultramic_studio.recorder.coordinator import RecordingCoordinator
 from ultramic_studio.core import AudioBlock, RecordingConfig
 from ultramic_studio.synchronized import SynchronizedAudioEngine
-
-
-def wait_for(check, timeout=5):
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if check():
-            return
-        time.sleep(.01)
-    assert check(), 'Condition did not complete.'
+from audio_helpers import feed, wait_for
 
 
 def read_audio(folder):
@@ -32,12 +24,6 @@ def read_audio(folder):
             assert f.getnframes() == segment['samples']
             pcm.extend(f.readframes(f.getnframes()))
     return meta, bytes(pcm)
-
-
-def feed(engine, data, first, end):
-    adc = 1 + first / 200_000
-    assert engine.feed(AudioBlock(data[first:end].tobytes(), first, adc, adc + .02,
-                                 round((adc + .02) * 1e9)))
 
 
 def test_in_block_start_and_retroactive_stop_keep_exact_pcm(tmp_path):
@@ -244,7 +230,13 @@ def test_unified_gui_camera_only_and_synchronized_audio_workflow(tmp_path, monke
         pump(lambda: window.controller.state == 'idle')
         pump(lambda: window.last_session is not None and not window.exports)
         assert window.controller.take['status'] == 'complete', window.controller.take
-        assert (window.last_session / 'listening_10x.mp3').exists()
+        # 10x MP3 parts are written during the take; no whole-take export runs after Stop.
+        first_part = window.last_session / 'mp3_parts' / 'microphone_take02_part0001_10x.mp3'
+        assert first_part.stat().st_size > 1000
+        assert window._last_mp3 == first_part
+        assert window.controller.take['mp3_dir'] == 'microphone/take02/mp3_parts'
+        assert window.controller.take['audio_chunk_seconds'] == 30
+        assert not (window.last_session / 'listening_10x.mp3').exists()
         assert (window.last_session / 'pretrigger.wav').exists()
         assert window.live.frequency_range == (50, 100)
         window.set_review_file(window.last_session / 'audio_0001.wav')
@@ -254,7 +246,7 @@ def test_unified_gui_camera_only_and_synchronized_audio_workflow(tmp_path, monke
         assert not errors
 
         # External commands can finish several takes while Qt is busy. Every
-        # completion must retain its own report/path and automatic MP3 export.
+        # completion must retain its own report/path and complete MP3 parts.
         folders = []
         for number in (3, 4):
             assert window.controller.request('START')['ok']
@@ -264,7 +256,10 @@ def test_unified_gui_camera_only_and_synchronized_audio_workflow(tmp_path, monke
             assert window.controller.finished.wait(5)
             assert window.controller.take['status'] == 'complete'
             folders.append(window.controller.run_dir / window.controller.take['audio_path'])
-        pump(lambda: all((folder / 'listening_10x.mp3').exists() for folder in folders) and not window.exports)
+        for number, folder in zip((3, 4), folders):
+            assert (folder / 'mp3_parts' / f'microphone_take{number:02d}_part0001_10x.mp3').is_file()
+        pump(lambda: 'take04_sync.json' in window.sync_summary.text())
+        assert not window.exports
         assert 'take04_sync.json' in window.sync_summary.text()
     finally:
         window.close()

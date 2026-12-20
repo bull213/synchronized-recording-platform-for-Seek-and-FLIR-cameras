@@ -46,6 +46,9 @@ DEFAULT_PLOT_SETTINGS = {
     'BIN_MINUTES': 30,
     'MIN_SAMPLES_PER_MINUTE': 30,
     'MATCH_COMMON_SUPPORT': True,
+    # Plot mouse temperature minus the cage-floor (ROI mean) temperature, which removes
+    # room-temperature swings that the camera otherwise reads as mouse temperature.
+    'SUBTRACT_CAGE_FLOOR': False,
     'OUTPUT_DIR': None,
     'OUTPUT_FILENAME': 'multi_mouse_thermal_summary.png',
     'DPI': 300,
@@ -218,9 +221,13 @@ def load_mouse_csv(path: Path | str, config=DEFAULT_PLOT_SETTINGS) -> pd.DataFra
       - Legacy stacked seek frames
     """
     path = Path(path)
+    subtract_floor = bool(config.get('SUBTRACT_CAGE_FLOOR', False))
     if path.is_dir() or path.suffix.lower() == '.npz':
         if path.is_dir() and path.name != 'pixels' and (path / 'temperature_timeseries.csv').is_file():
             return load_mouse_csv(path / 'temperature_timeseries.csv', config)
+        if subtract_floor:
+            raise ValueError(f'{path.name}: "Subtract cage floor" needs the temperature_timeseries.csv '
+                             'from a Cage ROI export; pixel files alone do not have it.')
         npz_files = _resolve_npz_files(path)
         if npz_files:
             return _load_npz_frames(path, config)
@@ -236,6 +243,9 @@ def load_mouse_csv(path: Path | str, config=DEFAULT_PLOT_SETTINGS) -> pd.DataFra
     with path.open('rb') as f:
         first_line = f.readline()
         if b'width=' in first_line and b'height=' in first_line and b'timestamp_utc_ns=' in first_line:
+            if subtract_floor:
+                raise ValueError(f'{path.name}: "Subtract cage floor" needs a Cage ROI export '
+                                 '(temperature_timeseries.csv with a roi_mean_c column).')
             return _load_legacy_seek_frames(path, config)
 
     df = pd.read_csv(path)
@@ -283,6 +293,14 @@ def load_mouse_csv(path: Path | str, config=DEFAULT_PLOT_SETTINGS) -> pd.DataFra
     lower, upper = config.get('VALID_TEMPERATURE_C', (-15.0, 65.0))
     valid = np.isfinite(temps) & (temps >= lower) & (temps <= upper)
     temps[~valid] = np.nan
+
+    if subtract_floor:
+        if 'roi_mean_c' not in df.columns or temp_col == 'roi_mean_c':
+            raise ValueError(f'{path.name}: "Subtract cage floor" needs a Cage ROI export '
+                             '(temperature_timeseries.csv with a roi_mean_c column).')
+        floor = pd.to_numeric(df['roi_mean_c'], errors='coerce').to_numpy(dtype=float)
+        floor[~(np.isfinite(floor) & (floor >= lower) & (floor <= upper))] = np.nan
+        temps = temps - floor
 
     mouse_id = str(df['mouse_id'].iloc[0]) if 'mouse_id' in df.columns else path.stem
     result = pd.DataFrame({
@@ -546,6 +564,119 @@ def _mouse_profile(trace: MouseTrace, config=DEFAULT_PLOT_SETTINGS) -> dict:
     )
 
 
+def _experiment_label(path: Path) -> str:
+    """Short name of the experiment a mouse file belongs to (skips generic roi_*/pixels folder names)."""
+    path = Path(path)
+    mouse_dir = path if path.is_dir() else path.parent
+    if mouse_dir.name.lower() == 'pixels':
+        mouse_dir = mouse_dir.parent
+    if path.is_file() and path.name != 'temperature_timeseries.csv' and mouse_dir == path.parent:
+        # a loose single-mouse file: its own folder is the experiment
+        return mouse_dir.name or path.stem
+    for ancestor in mouse_dir.parents:
+        if ancestor.name and not ancestor.name.lower().startswith('roi_'):
+            return ancestor.name
+    return mouse_dir.parent.name or path.stem
+
+
+def _unique_mouse_id(mouse_id: str, path: Path, existing) -> str:
+    """Keep mouse IDs unique when mice from different experiments share a name (e.g. two WT_01)."""
+    if mouse_id not in existing:
+        return mouse_id
+    candidate = f'{mouse_id} ({_experiment_label(path)})'
+    n = 2
+    unique = candidate
+    while unique in existing:
+        unique = f'{candidate} #{n}'
+        n += 1
+    return unique
+
+
+def _warn_mixed_recording_starts(raw_data: dict, cfg: dict):
+    """Warn when Time 0 = recording start but recordings began at different clock times."""
+    starts = [(m['mouse_id'], m['start_ts']) for mice in raw_data.values() for m in mice]
+    if len(starts) < 2:
+        return
+    tol = float(cfg.get('MAX_START_TIME_DIFF_MINUTES', 60))
+    ref_id, ref = starts[0]
+    ref_m = ref.hour * 60 + ref.minute
+    for mouse_id, ts in starts[1:]:
+        diff = abs((ts.hour * 60 + ts.minute - ref_m + 720) % 1440 - 720)
+        if diff > tol:
+            warnings.warn(
+                f'Time 0 is set to each recording start, but recordings started at different clock times '
+                f'({ref_id} at {ref:%H:%M}, {mouse_id} at {ts:%H:%M}). Light/dark shading follows {ref_id} only, '
+                'so mice are not aligned by time of day. Set a fixed start clock time to align them.',
+                RuntimeWarning, stacklevel=3,
+            )
+            return
+
+
+def parse_exclusions(rules, timezone_name: str) -> list[dict]:
+    """Normalise excluded periods.
+
+    Each rule is a dict {'mouse': ..., 'start': ..., 'end': ...} or a text line
+    'mouse, start, end'. Times are local clock times in the facility timezone
+    ('YYYY-MM-DD HH:MM'); a blank/'start'/'end' bound means open-ended. The mouse is
+    matched against the CSV mouse_id, the displayed mouse ID or the mouse folder name.
+    """
+    if not rules:
+        return []
+    if isinstance(rules, str):
+        rules = [line for line in rules.splitlines() if line.strip() and not line.strip().startswith('#')]
+    zone = ZoneInfo(timezone_name)
+    result = []
+    for rule in rules:
+        if isinstance(rule, str):
+            parts = [p.strip() for p in rule.split(',')]
+            if len(parts) != 3:
+                raise ValueError(f'Excluded period must be "mouse, from, to": {rule!r}')
+            rule = dict(zip(('mouse', 'start', 'end'), parts))
+        mouse = str(rule.get('mouse', '')).strip()
+        if not mouse:
+            raise ValueError(f'Excluded period has no mouse: {rule!r}')
+        bounds = []
+        for key in ('start', 'end'):
+            value = str(rule.get(key) or '').strip()
+            if value.lower() in ('', 'start', 'end', 'none', '-'):
+                bounds.append(None)
+                continue
+            try:
+                ts = pd.Timestamp(value)
+            except (ValueError, TypeError) as exc:
+                raise ValueError(f'Bad time {value!r} in excluded period for {mouse} (use YYYY-MM-DD HH:MM)') from exc
+            bounds.append(ts.tz_localize(zone) if ts.tzinfo is None else ts.tz_convert(zone))
+        if bounds[0] is not None and bounds[1] is not None and bounds[1] <= bounds[0]:
+            raise ValueError(f'Excluded period for {mouse} ends before it starts')
+        result.append({'mouse': mouse, 'start': bounds[0], 'end': bounds[1]})
+    return result
+
+
+def _mouse_folder_name(path: Path) -> str:
+    path = Path(path)
+    folder = path if path.is_dir() else path.parent
+    if folder.name.lower() == 'pixels':
+        folder = folder.parent
+    return folder.name
+
+
+def _excluded_seconds(exclusions: list[dict], names: set, start_ts, duration_s: int) -> np.ndarray:
+    """Boolean per-second mask (aligned to Time 0) of excluded periods for one mouse."""
+    excluded = np.zeros(duration_s, dtype=bool)
+    rules = [r for r in exclusions if r['mouse'] in names]
+    if not rules:
+        return excluded
+    times = start_ts + pd.to_timedelta(np.arange(duration_s), unit='s')
+    for r in rules:
+        hit = np.ones(duration_s, dtype=bool)
+        if r['start'] is not None:
+            hit &= np.asarray(times >= r['start'])
+        if r['end'] is not None:
+            hit &= np.asarray(times < r['end'])
+        excluded |= hit
+    return excluded
+
+
 def compute_group_analysis(
     input_dir: str | Path | None,
     groups: dict[str, list[str | Path]],
@@ -569,9 +700,14 @@ def compute_group_analysis(
     on_sec = on_time.hour * 3600 + on_time.minute * 60 if on_time else 7 * 3600
     off_sec = off_time.hour * 3600 + off_time.minute * 60 if off_time else 19 * 3600
 
+    exclusions = parse_exclusions(cfg.get('EXCLUDE_PERIODS'), timezone_name)
+
     # Load and align each mouse
     raw_data = {}
     grids = {}
+    excluded_by_mouse = {}
+    excluded_log = []
+    all_names = set()
     ref_start_ts = None
     for group_name, file_list in groups.items():
         if not file_list:
@@ -590,17 +726,34 @@ def compute_group_analysis(
             if ref_start_ts is None:
                 ref_start_ts = start_ts
             grid = one_second_grid(sec, temp, duration=duration_s)
-            mouse_id = str(df['mouse_id'].iloc[0])
+            source_id = str(df['mouse_id'].iloc[0])
+            mouse_id = _unique_mouse_id(source_id, path, grids)
+            names = {source_id, mouse_id, _mouse_folder_name(path)}
+            all_names |= names
+            excluded = _excluded_seconds(exclusions, names, start_ts, duration_s)
+            if excluded.any():
+                grid.loc[excluded, 'temperature_c'] = np.nan
+                excluded_log.append(f'{group_name}/{mouse_id}: {int(excluded.sum()) / 60:.0f} min excluded')
             grids[mouse_id] = grid
+            excluded_by_mouse[mouse_id] = excluded
             raw_data[group_name].append({
                 'mouse_id': mouse_id,
                 'path': path,
                 'grid': grid,
                 'start_ts': start_ts,
+                'excluded_s': int(excluded.sum()),
             })
 
     if not grids:
         raise ValueError('No valid mouse data found to analyze.')
+
+    unmatched = sorted({r['mouse'] for r in exclusions} - all_names)
+    if unmatched:
+        warnings.warn(f'Excluded periods name mice that are not in any group: {", ".join(unmatched)}',
+                      RuntimeWarning, stacklevel=2)
+
+    if parse_time_str(start_time) is None:
+        _warn_mixed_recording_starts(raw_data, cfg)
 
     if ref_start_ts is not None:
         start_sec = ref_start_ts.hour * 3600 + ref_start_ts.minute * 60 + ref_start_ts.second
@@ -613,7 +766,10 @@ def compute_group_analysis(
     # Compute common support mask if requested
     mask = None
     if match_common and len(grids) > 1:
-        mask = np.logical_and.reduce([g.temperature_c.notna().to_numpy() for g in grids.values()])
+        # Deliberately excluded periods (e.g. a mouse removed from its cage) must not remove
+        # that time from every other mouse, so they count as "covered" here.
+        mask = np.logical_and.reduce([g.temperature_c.notna().to_numpy() | excluded_by_mouse[m]
+                                      for m, g in grids.items()])
         if mask.sum() < 0.2 * duration_s:
             warnings.warn(
                 f'Strict common sampling support retained only {mask.sum():,} / {duration_s:,} seconds. '
@@ -683,8 +839,75 @@ def compute_group_analysis(
         on_sec=on_sec,
         off_sec=off_sec,
         mask=mask,
+        excluded_log=excluded_log,
+        mice={g: [dict(mouse_id=m['mouse_id'], path=str(m['path']), time0=m['start_ts'].isoformat(),
+                       excluded_minutes=round(m['excluded_s'] / 60, 1)) for m in mice]
+              for g, mice in raw_data.items()},
         config=cfg,
     )
+
+
+LABEL_GAP_PT = 12.0
+
+
+def _place_mean_labels(ax, labels_by_x: dict, pts_per_unit: float) -> None:
+    """Write each group-mean value next to its point without labels overlapping.
+
+    Labels go above positive means and below negative ones.  When two groups'
+    means are close, their labels are pushed apart vertically (keeping the
+    higher value on top) instead of being drawn on top of each other.
+    """
+    for x_pos, items in labels_by_x.items():
+        above = sorted(((v, c) for v, c in items if v >= 0), key=lambda item: item[0])
+        below = sorted(((v, c) for v, c in items if v < 0), key=lambda item: -item[0])
+        placed = []
+        last = None
+        for val, color in above:
+            # Text baseline sits 10 pt above the point.
+            y_pt = val * pts_per_unit + 10
+            if last is not None:
+                y_pt = max(y_pt, last + LABEL_GAP_PT)
+            placed.append((val, color, y_pt))
+            last = y_pt
+        last = None
+        for val, color in below:
+            # Text baseline sits 18 pt below the point (text is ~9 pt tall).
+            y_pt = val * pts_per_unit - 18
+            if last is not None:
+                y_pt = min(y_pt, last - LABEL_GAP_PT)
+            placed.append((val, color, y_pt))
+            last = y_pt
+        for val, color, y_pt in placed:
+            ax.annotate(f'{val:+.2f}°C', (x_pos, val), xytext=(0, y_pt - val * pts_per_unit),
+                        textcoords='offset points', ha='center', color=color,
+                        fontsize=9, weight='bold', zorder=7,
+                        bbox=dict(boxstyle='round,pad=0.12', facecolor='white',
+                                  edgecolor='none', alpha=0.75))
+
+
+def _time_axis_mode(analysis_results: dict) -> str:
+    """How much real-time information the profile x-axis can honestly show.
+
+    'date'  - every mouse's Time 0 is the same moment of the same day: show clock and date.
+    'clock' - Time 0 is the same clock time but on different days (combined sessions):
+              show clock time and 'Day N' instead of one session's calendar date.
+    'hours' - Time 0 falls at different clock times: show elapsed hours only.
+    """
+    starts = []
+    for mice in (analysis_results.get('mice') or {}).values():
+        for m in mice:
+            try:
+                starts.append(pd.Timestamp(m['time0']))
+            except (KeyError, TypeError, ValueError):
+                continue
+    if not starts:
+        return 'date' if analysis_results.get('start_ts') is not None else 'hours'
+    clock = {(t.hour * 3600 + t.minute * 60 + t.second) // 60 for t in starts}
+    if len(clock) > 1:
+        return 'hours'
+    if len({t.date() for t in starts}) > 1:
+        return 'clock'
+    return 'date'
 
 
 def draw_group_figure(analysis_results: dict) -> plt.Figure:
@@ -718,17 +941,22 @@ def draw_group_figure(analysis_results: dict) -> plt.Figure:
         'savefig.facecolor': 'white',
     })
 
-    fig_w = max(10.65, 10.65 * (window_hours / 24.0) ** 0.3)
-    fig_h = 4.2
-    fig = plt.figure(figsize=(fig_w, fig_h))
-
-    # Panel geometry: well-spaced non-overlapping 3 panels
+    # Panel geometry (inches): well-spaced non-overlapping 3 panels
     p1_w = 2.25
     p3_w = 2.25
     p1_left = 0.94
     p2_left = 3.90
-    p3_left = fig_w - 2.85
-    prof_w = max(4.0, (p3_left - 0.75) - p2_left)
+    p3_margin = 2.85      # from panel 3's left edge to the figure's right edge
+    gap_23 = 0.75         # room for panel 3's y-axis labels
+    min_prof_w = 4.0
+    # Short windows used to give the profile less than its 4-in minimum, so it ran into
+    # panel 3's axis labels; the figure is never narrower than what the panels need.
+    min_fig_w = p2_left + min_prof_w + gap_23 + p3_margin
+    fig_w = max(min_fig_w, 10.65 * (window_hours / 24.0) ** 0.3)
+    fig_h = 4.2
+    fig = plt.figure(figsize=(fig_w, fig_h))
+    p3_left = fig_w - p3_margin
+    prof_w = (p3_left - gap_23) - p2_left
 
     ax_contrast = fig.add_axes([p1_left / fig_w, 0.78 / fig_h, p1_w / fig_w, 2.24 / fig_h])
     ax_profile = fig.add_axes([p2_left / fig_w, 0.78 / fig_h, prof_w / fig_w, 2.24 / fig_h])
@@ -745,6 +973,7 @@ def draw_group_figure(analysis_results: dict) -> plt.Figure:
     ax_contrast.axvspan(-0.35, 0.5, color=LIGHT_BG, linewidth=0, zorder=0)
     ax_contrast.axvspan(0.5, 1.35, color=DARK_BG, linewidth=0, zorder=0)
 
+    mean_labels = {0: [], 1: []}
     for g in genotypes:
         color = group_colors[g]
         style = group_styles[g]
@@ -758,15 +987,13 @@ def draw_group_figure(analysis_results: dict) -> plt.Figure:
         mean_d = group_p.dark.mean()
         ax_contrast.plot([0, 1], [mean_l, mean_d], color=color, linewidth=2.1,
                          linestyle=style, marker='o', markersize=6, markeredgecolor='white', zorder=5)
-
-        for x_pos, val in enumerate([mean_l, mean_d]):
-            offset = 10 if val >= 0 else -18
-            ax_contrast.annotate(f'{val:+.2f}°C', (x_pos, val), xytext=(0, offset),
-                                textcoords='offset points', ha='center', color=color,
-                                fontsize=9, weight='bold')
+        mean_labels[0].append((float(mean_l), color))
+        mean_labels[1].append((float(mean_d), color))
 
     max_val = max(0.5, abs(paired[['light', 'dark']].to_numpy()).max() + 0.25)
     ax_contrast.set_ylim(-max_val, max_val)
+    axis_height_pt = 2.24 * 72.0
+    _place_mean_labels(ax_contrast, mean_labels, axis_height_pt / (2 * max_val))
     ax_contrast.set_xlim(-0.35, 1.35)
     ax_contrast.set_xticks([0, 1], ['LIGHT', 'DARK'])
     ax_contrast.set_ylabel('Mean Δ temperature (°C)', color=INK)
@@ -849,21 +1076,24 @@ def draw_group_figure(analysis_results: dict) -> plt.Figure:
     start_ts = analysis_results.get('start_ts')
     tick_step = 6 if window_hours <= 48 else 12
     ticks = np.arange(0, window_hours + 0.1, tick_step)
+    axis_mode = _time_axis_mode(analysis_results) if start_ts is not None else 'hours'
     labels = []
     for h in ticks:
         h_int = int(round(h))
-        if start_ts is not None:
-            t = start_ts + pd.Timedelta(seconds=h * 3600)
-            time_str = t.strftime('%H:%M')
-            if h_int % 24 == 0:
-                labels.append(f"{h_int}\n{time_str}\n{t.strftime('%d-%b')}")
-            else:
-                labels.append(f"{h_int}\n{time_str}")
-        else:
+        if axis_mode == 'hours':
             labels.append(f"{h_int}")
+            continue
+        t = start_ts + pd.Timedelta(seconds=h * 3600)
+        time_str = t.strftime('%H:%M')
+        if h_int % 24 == 0:
+            day_str = t.strftime('%d-%b') if axis_mode == 'date' else f"Day {h_int // 24 + 1}"
+            labels.append(f"{h_int}\n{time_str}\n{day_str}")
+        else:
+            labels.append(f"{h_int}\n{time_str}")
     ax_profile.set_xticks(ticks)
     ax_profile.set_xticklabels(labels, linespacing=0.92)
-    ax_profile.set_xlabel('Time (h) / Real time', color=INK, labelpad=7)
+    xlabel = 'Time (h)' if axis_mode == 'hours' else 'Time (h) / Clock time'
+    ax_profile.set_xlabel(xlabel, color=INK, labelpad=7)
 
     # ------------------ PANEL 3: Temperature Decrease ------------------
     ax_summary.set_title('Temperature decrease\nduring light', pad=15, weight='bold', color=INK)
@@ -909,6 +1139,9 @@ def draw_group_figure(analysis_results: dict) -> plt.Figure:
     fig.legend(handles=handles, loc='upper center', bbox_to_anchor=(0.5, 0.985),
                ncol=min(len(handles), 4), frameon=False, handlelength=3,
                columnspacing=3, labelcolor='linecolor', fontsize=10)
+    if (analysis_results.get('config') or {}).get('SUBTRACT_CAGE_FLOOR'):
+        fig.text(0.012, 0.975, 'Mouse temperature minus cage-floor temperature',
+                 ha='left', va='top', fontsize=9, color=INK, style='italic')
 
     return fig
 
@@ -934,5 +1167,19 @@ def create_group_plot(input_dir: str | Path | None, groups: dict[str, list[str |
     results['paired'].to_csv(out_dir / 'per_mouse_dark_minus_light.csv')
     results['phase'].to_csv(out_dir / 'per_mouse_phase_summary.csv', index=False)
     results['data'].to_csv(out_dir / 'extracted_temperature_timeseries.csv', index=False)
+
+    # Record exactly how the figure was made (groups, mice, Time 0, exclusions, settings)
+    keep = ('START_TIME', 'TIME_WINDOW_HOURS', 'LIGHTS_ON_TIME', 'LIGHTS_OFF_TIME', 'TIMEZONE',
+            'BIN_MINUTES', 'MATCH_COMMON_SUPPORT', 'SUBTRACT_CAGE_FLOOR', 'EXCLUDE_PERIODS')
+    mask = results.get('mask')
+    record = {
+        'figure': str(out_png),
+        'settings': {k: cfg.get(k) for k in keep},
+        'common_support_seconds': None if mask is None else [int(mask.sum()), int(mask.size)],
+        'mice': results.get('mice', {}),
+        'exclusions_applied': results.get('excluded_log', []),
+    }
+    (out_dir / f'{out_png.stem}_settings.json').write_text(
+        json.dumps(record, indent=2, default=str), encoding='utf-8')
 
     return out_png

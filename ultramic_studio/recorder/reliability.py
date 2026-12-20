@@ -4,6 +4,7 @@ from __future__ import annotations
 import atexit
 import ctypes
 import faulthandler
+import functools
 import json
 import logging
 from logging.handlers import QueueHandler, QueueListener, RotatingFileHandler
@@ -22,6 +23,7 @@ FRAME_BUFFER_BYTES = 256 * 1024 ** 2
 log = logging.getLogger('ultramic.recording')
 _listener = None
 _crash_file = None
+_watchdog = None
 
 
 def frame_stream(item):
@@ -205,9 +207,156 @@ class PowerInhibitor:
         self.active = bool(active)
 
 
+class _ProcessMemoryCounters(ctypes.Structure):
+    _fields_ = [('cb', ctypes.c_uint32), ('PageFaultCount', ctypes.c_uint32),
+                ('PeakWorkingSetSize', ctypes.c_size_t), ('WorkingSetSize', ctypes.c_size_t),
+                ('QuotaPeakPagedPoolUsage', ctypes.c_size_t), ('QuotaPagedPoolUsage', ctypes.c_size_t),
+                ('QuotaPeakNonPagedPoolUsage', ctypes.c_size_t), ('QuotaNonPagedPoolUsage', ctypes.c_size_t),
+                ('PagefileUsage', ctypes.c_size_t), ('PeakPagefileUsage', ctypes.c_size_t),
+                ('PrivateUsage', ctypes.c_size_t)]
+
+
+@functools.cache
+def _win32_api():
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    psapi = ctypes.WinDLL('psapi', use_last_error=True)
+    user = ctypes.WinDLL('user32', use_last_error=True)
+    kernel.GetCurrentProcess.restype = ctypes.c_void_p
+    kernel.GetProcessHandleCount.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+    kernel.GetProcessHandleCount.restype = ctypes.c_int
+    psapi.GetProcessMemoryInfo.argtypes = [ctypes.c_void_p, ctypes.POINTER(_ProcessMemoryCounters), ctypes.c_uint32]
+    psapi.GetProcessMemoryInfo.restype = ctypes.c_int
+    user.GetGuiResources.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    user.GetGuiResources.restype = ctypes.c_uint32
+    return kernel, psapi, user
+
+
+def process_resources():
+    """Memory, handle and GUI-object counters of this process (Windows only).
+
+    Slow growth of private bytes, handles, or GDI/USER objects over hours is
+    the signature of a leak that eventually crashes a native library.
+    """
+    result = dict(threads=threading.active_count())
+    if sys.platform != 'win32':
+        return result
+    kernel, psapi, user = _win32_api()
+    process = kernel.GetCurrentProcess()
+    counters = _ProcessMemoryCounters()
+    counters.cb = ctypes.sizeof(counters)
+    if psapi.GetProcessMemoryInfo(process, ctypes.byref(counters), counters.cb):
+        result.update(private_mb=round(counters.PrivateUsage / 2 ** 20, 1),
+                      working_set_mb=round(counters.WorkingSetSize / 2 ** 20, 1),
+                      peak_working_set_mb=round(counters.PeakWorkingSetSize / 2 ** 20, 1),
+                      peak_private_mb=round(counters.PeakPagefileUsage / 2 ** 20, 1))
+    handles = ctypes.c_uint32()
+    if kernel.GetProcessHandleCount(process, ctypes.byref(handles)):
+        result['handles'] = handles.value
+    result['gdi_objects'] = user.GetGuiResources(process, 0)
+    result['user_objects'] = user.GetGuiResources(process, 1)
+    return result
+
+
+class RecorderWatchdog:
+    """Log a resource heartbeat and dump all thread stacks when the GUI stalls.
+
+    The GUI calls tick() every timer tick. A separate thread calls check(),
+    so a frozen GUI cannot also freeze the diagnostics.
+    """
+
+    def __init__(self, logger, dump, *, interval=60.0, stall_seconds=20.0,
+                 clock=time.monotonic, resources=process_resources):
+        self.logger, self.dump = logger, dump
+        self.interval, self.stall_seconds = interval, stall_seconds
+        self.clock, self.resources = clock, resources
+        self.stats = None
+        self.lock = threading.Lock()
+        now = clock()
+        self.last_tick = now
+        self.max_gap = 0.0
+        self.next_beat = now + interval
+        self.dumped = False
+        self.stop_event = threading.Event()
+        self.thread = None
+
+    def tick(self):
+        now = self.clock()
+        with self.lock:
+            self.max_gap = max(self.max_gap, now - self.last_tick)
+            self.last_tick = now
+            self.dumped = False
+
+    def check(self):
+        now = self.clock()
+        with self.lock:
+            stalled = now - self.last_tick
+            dump = stalled > self.stall_seconds and not self.dumped
+            if dump:
+                self.dumped = True
+            beat = now >= self.next_beat
+            if beat:
+                gap = max(self.max_gap, stalled)
+                self.max_gap = 0.0
+                self.next_beat = now + self.interval
+        if dump:
+            self.logger.warning('GUI has not updated for %.1f s; dumping all thread stacks.', stalled)
+            self.dump(stalled)
+        if beat:
+            fields = {}
+            try:
+                fields.update(self.resources())
+            except Exception as exc:
+                fields['resources_error'] = str(exc)
+            provider = self.stats
+            if provider is not None:
+                try:
+                    fields.update(provider())
+                except Exception as exc:
+                    fields['stats_error'] = f'{type(exc).__name__}: {exc}'
+            fields['max_gui_gap_s'] = round(gap, 3)
+            self.logger.info('Heartbeat %s', json.dumps(fields, sort_keys=True, default=str))
+
+    def _run(self):
+        while not self.stop_event.wait(1.0):
+            try:
+                self.check()
+            except Exception:
+                self.logger.exception('Diagnostics watchdog iteration failed')
+
+    def start(self):
+        self.thread = threading.Thread(target=self._run, name='Diagnostics watchdog', daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        self.stop_event.set()
+        if self.thread is not None:
+            self.thread.join(5)
+
+
+def watchdog_tick():
+    """Called by the GUI timer; a no-op unless the app configured diagnostics."""
+    if _watchdog is not None:
+        _watchdog.tick()
+
+
+def set_watchdog_stats(provider):
+    """Register a thread-safe callable returning extra heartbeat fields."""
+    if _watchdog is not None:
+        _watchdog.stats = provider
+
+
+def _dump_stacks(stalled_seconds):
+    # Only the watchdog calls this, and it is created after _crash_file is open.
+    _crash_file.write(f'\n--- GUI stalled {stalled_seconds:.1f} s at {time.strftime("%Y-%m-%d %H:%M:%S")}; '
+                      'all thread stacks follow (the process is still running) ---\n')
+    _crash_file.flush()
+    faulthandler.dump_traceback(_crash_file, all_threads=True)
+    _crash_file.flush()
+
+
 def configure_recording_logging(folder=None):
     """Called by launchers, never by imports or tests; callbacks log asynchronously."""
-    global _listener, _crash_file
+    global _listener, _crash_file, _watchdog
     if _listener is not None:
         return
     root = Path(folder) if folder else Path(os.environ.get('LOCALAPPDATA', Path.home())) / 'UltramicStudio' / 'logs'
@@ -232,7 +381,12 @@ def configure_recording_logging(folder=None):
     if crash_path.exists() and crash_path.stat().st_size > 5 * 1024 ** 2:
         crash_path.replace(root / 'native-crash.previous.log')
     _crash_file = crash_path.open('a', encoding='utf-8')
+    # A start marker lets a later native crash dump be matched to this run.
+    _crash_file.write(f'\n--- recorder started {time.strftime("%Y-%m-%d %H:%M:%S")} pid {os.getpid()} ---\n')
+    _crash_file.flush()
     faulthandler.enable(_crash_file)
+    _watchdog = RecorderWatchdog(log, _dump_stacks)
+    _watchdog.start()
     old_sys_hook, old_thread_hook = sys.excepthook, threading.excepthook
 
     def exception_hook(exc_type, value, trace):

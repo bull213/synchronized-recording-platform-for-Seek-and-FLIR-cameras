@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypedDict
 
 from ..paths import application_folder, resource_folder
+from ..reliability import log
 
 if TYPE_CHECKING:
     from numpy.typing import NDArray
@@ -101,6 +102,7 @@ class _FlirCameraRecord(TypedDict, total=False):
     initialized: bool
     acquiring: bool
     serial: str
+    fps: float
 
 
 def _seek_candidates() -> Iterator[Path]:
@@ -183,10 +185,12 @@ def _set_enum(sdk: Any, node_map: Any, name: str, value: str) -> None:
     node.SetIntValue(node.GetEntryByName(value).GetValue())
 
 
-def _set_if_writable(sdk: Any, node: Any, value: bool | float) -> None:
+def _set_if_writable(sdk: Any, node: Any, value: bool | float) -> bool:
     """Set an optional node only when the SDK reports it usable."""
     if sdk.IsAvailable(node) and sdk.IsWritable(node):
         node.SetValue(value)
+        return True
+    return False
 
 
 def _configure_flir_camera(sdk: Any, record: _FlirCameraRecord) -> None:
@@ -196,14 +200,49 @@ def _configure_flir_camera(sdk: Any, record: _FlirCameraRecord) -> None:
     record['initialized'] = True
     record['serial'] = camera.TLDevice.DeviceSerialNumber.GetValue()
     nodes = camera.GetNodeMap()
+    is_real_sdk = hasattr(nodes, 'GetNodes')
 
     _set_enum(sdk, nodes, 'TriggerMode', 'Off')
-    enable_rate = sdk.CBooleanPtr(nodes.GetNode('AcquisitionFrameRateEnable'))
-    _set_if_writable(sdk, enable_rate, True)
-    rate = sdk.CFloatPtr(nodes.GetNode('AcquisitionFrameRate'))
-    _set_if_writable(sdk, rate, _FLIR_FRAME_RATE_HZ)
+
+    if is_real_sdk:
+        auto_rate = nodes.GetNode('AcquisitionFrameRateAuto')
+        if auto_rate is not None and sdk.IsAvailable(auto_rate) and sdk.IsWritable(auto_rate):
+            try:
+                _set_enum(sdk, nodes, 'AcquisitionFrameRateAuto', 'Off')
+            except Exception as exc:
+                log.warning('Could not disable AcquisitionFrameRateAuto: %s', exc)
+
+    enable_rate = nodes.GetNode('AcquisitionFrameRateEnable')
+    if enable_rate is None:
+        enable_rate = nodes.GetNode('AcquisitionFrameRateEnabled')
+    if enable_rate is None:
+        enable_rate = nodes.GetNode('AcquisitionFrameRateControlEnable')
+    if enable_rate is not None:
+        _set_if_writable(sdk, sdk.CBooleanPtr(enable_rate), True)
+
+    rate_node = nodes.GetNode('AcquisitionFrameRate')
+    rate = None
+    if rate_node is not None:
+        rate = sdk.CFloatPtr(rate_node)
+        _set_if_writable(sdk, rate, _FLIR_FRAME_RATE_HZ)
+
     _set_enum(sdk, nodes, 'ExposureAuto', 'Off')
-    sdk.CFloatPtr(nodes.GetNode('ExposureTime')).SetValue(_FLIR_EXPOSURE_US)
+    exposure_node = nodes.GetNode('ExposureTime')
+    if exposure_node is not None:
+        sdk.CFloatPtr(exposure_node).SetValue(_FLIR_EXPOSURE_US)
+
+    # On real hardware, ensure frame rate is not clamped by pre-existing long exposure
+    if is_real_sdk and rate is not None:
+        _set_if_writable(sdk, rate, _FLIR_FRAME_RATE_HZ)
+
+    if rate is not None and hasattr(rate, 'GetValue'):
+        try:
+            record['fps'] = rate.GetValue()
+        except Exception:
+            record['fps'] = _FLIR_FRAME_RATE_HZ
+    else:
+        record['fps'] = _FLIR_FRAME_RATE_HZ
+
     _set_enum(sdk, camera.GetTLStreamNodeMap(), 'StreamBufferHandlingMode', 'NewestOnly')
     camera.BeginAcquisition()
     record['acquiring'] = True

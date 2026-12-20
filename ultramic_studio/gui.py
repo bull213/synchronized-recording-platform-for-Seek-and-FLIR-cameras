@@ -17,6 +17,7 @@ from .audio import BLOCK, RATE, DemoSource, create_input_source, list_devices
 from .core import RecorderEngine, RecordingConfig
 from .dsp import StreamingSTFT, file_spectrogram
 from .export import export_mp3, export_session
+from .settings import app_settings
 from .triggers import SerialTrigger, SoftwareTrigger
 
 
@@ -188,7 +189,7 @@ class MainWindow(W.QMainWindow):
         self.resize(1370, 900)
         self.setMinimumSize(1050, 700)
         self.setStyleSheet(STYLE)
-        self.settings = QtCore.QSettings("UltramicStudio", "Recorder")
+        self.settings = app_settings("Recorder")
         self.engine = None
         self.source = None
         self.serial_trigger = None

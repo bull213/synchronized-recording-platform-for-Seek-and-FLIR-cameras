@@ -690,7 +690,7 @@ class RoiWindow(W.QMainWindow):
 
         prefs = getattr(self.coordinator, 'settings', None)
         dialog = GroupThermalPlotDialog(self, prefs, self.last_export)
-        dialog.import_cage_roi_folder(self.last_export)
+        dialog.import_cage_roi_folder(self.last_export, mode='replace')
         if dialog.exec():
             data = dialog.result_data
             try:

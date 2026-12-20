@@ -38,11 +38,13 @@ def readiness(controller, sample_mode, closing=False):
         mode = options.get('recording_mode', 'combined')
         seek_ready = getattr(controller, 'seek_ready', False)
         flir_cams = getattr(controller, 'flir_cams', [])
-        if mode in ('combined', 'seek_only') and not seek_ready:
+        mic_selected = options.get('microphone', False)
+        # Cameras + microphone falls back to FLIR + microphone when Seek is missing.
+        seek_skipped = mode == 'combined' and mic_selected and not seek_ready and bool(flir_cams)
+        if mode in ('combined', 'seek_only') and not seek_ready and not seek_skipped:
             return False, 'Waiting for Seek. Check the camera connection.', 'devices'
         if mode in ('combined', 'flir_mp4') and not flir_cams:
             return False, 'Waiting for FLIR. Check the camera connection.', 'devices'
-        mic_selected = options.get('microphone', False)
         if mic_selected:
             audio_ready = getattr(controller, '_audio_ready', None)
             ready_audio = audio_ready() if callable(audio_ready) else False
@@ -50,7 +52,7 @@ def readiness(controller, sample_mode, closing=False):
                 return False, 'Connect the microphone and wait for audio.', 'microphone'
         shutter_settings = getattr(controller, 'shutter_settings', {}) or {}
         auto_shutter = shutter_settings.get('automatic', True) if isinstance(shutter_settings, dict) else True
-        if mode in ('combined', 'seek_only') and sample_mode == 'after_shutter' and auto_shutter:
+        if mode in ('combined', 'seek_only') and not seek_skipped and sample_mode == 'after_shutter' and auto_shutter:
             return False, 'After-shutter sampling needs Custom shutter. Apply shutter settings.', 'seek'
         ready_fn = getattr(controller, 'ready', None)
         try:
@@ -59,6 +61,8 @@ def readiness(controller, sample_mode, closing=False):
             return False, f'Waiting for selected devices ({exc}).', 'devices'
         if not is_ready:
             return False, 'Waiting for the selected devices to become ready.', 'devices'
+        if seek_skipped:
+            return True, 'Seek not connected. Ready to record FLIR + microphone.', ''
         return True, 'Ready to record the selected devices.', ''
 
 
@@ -265,8 +269,10 @@ class RecorderPresentation:
         self.audio_section = Section('Audio settings', self.settings, 'audio')
         self.audio_section.field('Microphone identifier', self.serial_number)
         self.audio_section.field('Pre-trigger audio', self.pre)
-        self.auto_mp3.setText('Create audible MP3 after recording')
+        self.audio_section.field('Audio chunk length', self.audio_chunk)
+        self.auto_mp3.setText('Save MP3 parts while recording')
         self.audio_section.form.addWidget(self.auto_mp3)
+        self.audio_section.field('MP3 speed', self.mp3_speed)
         self.audio_section.form.addWidget(self.audio_output_note)
 
         # Host sidebar container
